@@ -8,7 +8,7 @@ use crate::constants;
 use crate::helper;
 use crate::mount;
 use crate::telemetry;
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use log::debug;
 use log::error;
 use log::info;
@@ -20,7 +20,7 @@ use std::{
     process::{self},
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct PartInfo {
     pub(crate) number: i32,
     pub(crate) part_type: String,
@@ -384,9 +384,6 @@ impl Distro {
         distro: &mut Distro,
     ) {
         let mut lv: Vec<LogicalVolume> = Vec::new();
-        // The command 'vgchange -ay' is required to make the logical volumes available which are residing on the partition. i
-        // Otherwise we won't be able to get details on those logical volumes.
-        let _ = helper::run_cmd("vgchange -ay");
 
         part.iter_mut()
             .filter(|lvm| lvm.part_type.contains("8E00"))
@@ -773,6 +770,190 @@ impl Distro {
         partitions.iter().any(|part| part.fstype == "crypt?")
     }
 
+    fn can_probe_plaintext_lvm(partitions: &[PartInfo]) -> bool {
+        Self::is_fs_crypt_detected(partitions)
+            && partitions.iter().all(|part| {
+                part.fstype != "crypt" && (part.fstype != "crypt?" || part.part_type == "8300")
+            })
+            && partitions
+                .iter()
+                .any(|part| part.part_type == "8E00" && part.fstype == "LVM2_member")
+    }
+
+    fn plaintext_volume_group(device: &str, report: &str) -> Result<Option<String>> {
+        let rows: Vec<Vec<&str>> = report
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        if rows.iter().any(|row| row.len() != 3) {
+            bail!("Incomplete physical-volume metadata while inspecting {device}");
+        }
+        let targets: Vec<_> = rows.iter().filter(|row| row[0] == device).collect();
+        if targets.len() != 1 {
+            bail!("Cannot identify exactly one physical-volume record for {device}");
+        }
+        let target = targets[0];
+        if target[1] != "rootvg" {
+            return Ok(None);
+        }
+        let uuid = target[2];
+        if !uuid
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        {
+            bail!("Invalid volume-group identity for {device}");
+        }
+        if rows
+            .iter()
+            .filter(|row| row[1] == target[1] || row[2] == uuid)
+            .count()
+            != 1
+        {
+            bail!("Plaintext discovery requires one unambiguous volume group on {device}");
+        }
+        Ok(Some(uuid.to_string()))
+    }
+
+    fn contains_plaintext_root_lv(details: &str) -> bool {
+        details.lines().any(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            fields.len() == 3
+                && fields[0] == "rootvg-rootlv"
+                && fields[1] == "lvm"
+                && matches!(fields[2], "xfs" | "ext4")
+        })
+    }
+
+    fn discovery_command(program: &str, arguments: &[&str]) -> Result<String> {
+        let output = process::Command::new(program)
+            .args(arguments)
+            .output()
+            .with_context(|| format!("Cannot run {program} during plaintext guest discovery"))?;
+        if !output.status.success() {
+            bail!(
+                "{program} failed during plaintext guest discovery: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        String::from_utf8(output.stdout).context("Invalid plaintext discovery command output")
+    }
+
+    fn has_plaintext_root_candidate(partitions: &[PartInfo], cli_info: &CliInfo) -> Result<bool> {
+        if !Self::can_probe_plaintext_lvm(partitions) {
+            return Ok(false);
+        }
+        let report =
+            Self::discovery_command("pvs", &["--noheadings", "-o", "pv_name,vg_name,vg_uuid"])?;
+        for partition in partitions
+            .iter()
+            .filter(|part| part.part_type == "8E00" && part.fstype == "LVM2_member")
+        {
+            let device = helper::realpath(&format!(
+                "{}{}",
+                helper::get_recovery_disk_path(cli_info),
+                partition.number
+            ))?;
+            if Self::probe_plaintext_pv(&device, &report, Self::discovery_command)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn probe_plaintext_pv(
+        device: &str,
+        report: &str,
+        run: impl Fn(&str, &[&str]) -> Result<String>,
+    ) -> Result<bool> {
+        let Some(uuid) = Self::plaintext_volume_group(device, report)? else {
+            return Ok(false);
+        };
+        let selection = format!("vg_uuid={uuid}");
+        let names = run(
+            "lvs",
+            &["--noheadings", "-o", "lv_name", "--select", &selection],
+        )?;
+        if !names.lines().any(|line| line.trim() == "rootlv") {
+            return Ok(false);
+        }
+        // Metadata remains visible after cleanup deactivates the VG.
+        run("vgchange", &["-ay", "--select", &selection])?;
+        let details = run("lsblk", &["-ln", device, "-o", "NAME,TYPE,FSTYPE"])?;
+        Ok(Self::contains_plaintext_root_lv(&details))
+    }
+
+    fn identify_legacy_plaintext_efi(
+        partitions: &mut [PartInfo],
+        cli_info: &CliInfo,
+    ) -> Result<()> {
+        if partitions.iter().any(|part| part.part_type == "EF00") {
+            return Ok(());
+        }
+        mount::mkdir_assert()?;
+        let status = process::Command::new("mountpoint")
+            .args(["-q", constants::ASSERT_PATH])
+            .status()
+            .context("Cannot check the plaintext discovery mountpoint")?;
+        match status.code() {
+            Some(32) => {}
+            Some(0) => bail!("Plaintext discovery mountpoint is already in use"),
+            _ => bail!("Cannot determine whether the plaintext discovery mountpoint is in use"),
+        }
+        let mut found = false;
+        for partition in partitions.iter_mut().filter(|part| part.fstype == "vfat") {
+            let device = format!(
+                "{}{}",
+                helper::get_recovery_disk_path(cli_info),
+                partition.number
+            );
+            Self::discovery_command(
+                "mount",
+                &["-t", "vfat", "-o", "ro", &device, constants::ASSERT_PATH],
+            )?;
+            let contains_efi = Path::new(constants::ASSERT_PATH).join("EFI").is_dir();
+            Self::discovery_command("umount", &[constants::ASSERT_PATH])?;
+            if contains_efi {
+                if found {
+                    bail!("Multiple legacy FAT partitions contain an EFI directory");
+                }
+                info!("Confirmed EFI filesystem on legacy FAT partition {device}");
+                partition.part_type = "EF00".to_string();
+                found = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn try_plaintext_lvm_discovery(
+        partitions: &[PartInfo],
+        cli_info: &CliInfo,
+    ) -> Result<Option<(Vec<PartInfo>, Distro)>> {
+        if !cli_info.ade_password.is_empty() {
+            return Ok(None);
+        }
+        if !Self::has_plaintext_root_candidate(partitions, cli_info)? {
+            return Ok(None);
+        }
+        let mut known_partitions: Vec<_> = partitions
+            .iter()
+            .filter(|part| part.fstype != "crypt?")
+            .cloned()
+            .collect();
+        let mut candidate = Distro::default();
+        Self::identify_legacy_plaintext_efi(&mut known_partitions, cli_info)?;
+        Self::build_logical_volume_details(&mut known_partitions, cli_info, &mut candidate);
+        let name = Self::what_distro_name_version(&mut known_partitions, cli_info, &mut candidate)
+            .context(
+                "Plaintext rootlv did not identify a guest operating system; refusing to guess ADE",
+            )?;
+        if name.name.is_empty() || name.version_id.is_empty() {
+            bail!("Plaintext rootlv has incomplete guest operating-system identity");
+        }
+        candidate.distro_name_version = name;
+        Ok(Some((known_partitions, candidate)))
+    }
+
     fn enable_ade(cli_info: &mut CliInfo, partition_details: &mut [PartInfo], distro: &mut Distro) {
         match ade::prepare_ade_environment(cli_info, partition_details).is_err() {
             true => {
@@ -882,27 +1063,42 @@ impl Distro {
             &partition_details
         );
 
-        // at this point is is still not determined whether, if the fs_type is crypt, the disk needs to manually decrypted
-        if Self::is_fs_crypt_detected(&partition_details) {
+        let plaintext_guest = Self::try_plaintext_lvm_discovery(&partition_details, cli_info)
+            .unwrap_or_else(|discovery_error| {
+                error!("Cannot verify plaintext guest discovery: {discovery_error:#}");
+                process::exit(1);
+            });
+        let plaintext_name = if let Some((known_partitions, candidate)) = plaintext_guest {
+            info!(
+                "Confirmed plaintext guest OS on the recovery PV; excluding unknown ancillary partitions."
+            );
+            partition_details = known_partitions;
+            distro.is_lvm = candidate.is_lvm;
+            Some(candidate.distro_name_version)
+        } else {
+            None
+        };
+
+        // Unknown roots without positive plaintext OS proof retain detached-header ADE recovery.
+        if plaintext_name.is_none() && Self::is_fs_crypt_detected(&partition_details) {
             /*
                The ADE disk gets decrypted and if we find an LVM signature we need to import the VG.
                Also, the LV on it get determined.
             */
             Self::enable_ade(cli_info, &mut partition_details, &mut distro);
             Self::ade_prepare_lv(&mut partition_details, &mut distro);
-        } else {
+        } else if plaintext_name.is_none() {
             /*
                No encrypted disk got detected.
                It is also required to determine the LVs on the disk.
             */
+            let _ = helper::run_cmd("vgchange -ay");
             Self::build_logical_volume_details(&mut partition_details, cli_info, &mut distro);
         }
 
-        let distro_name = match Self::what_distro_name_version(
-            &mut partition_details,
-            cli_info,
-            &mut distro,
-        ) {
+        let distro_name = match plaintext_name.or_else(|| {
+            Self::what_distro_name_version(&mut partition_details, cli_info, &mut distro)
+        }) {
             Some(distro_name) => distro_name,
             None => {
                 error!("No OS partition found.");
@@ -956,5 +1152,201 @@ impl Distro {
         distro.cli_info = cli_info.clone();
 
         distro
+    }
+}
+
+#[cfg(test)]
+mod plaintext_discovery_tests {
+    use super::{Distro, PartInfo};
+    use anyhow::{Result, bail};
+    use std::cell::RefCell;
+
+    fn partition(number: i32, part_type: &str, fstype: &str) -> PartInfo {
+        PartInfo {
+            number,
+            part_type: part_type.to_string(),
+            fstype: fstype.to_string(),
+            ..PartInfo::default()
+        }
+    }
+
+    fn oracle_layout() -> Vec<PartInfo> {
+        vec![
+            partition(1, "8300", "crypt?"),
+            partition(2, "8300", "xfs"),
+            partition(3, "0700", "vfat"),
+            partition(5, "8E00", "LVM2_member"),
+        ]
+    }
+
+    #[test]
+    fn plaintext_pv_with_unknown_ancillary_partition_is_probed() {
+        assert!(Distro::can_probe_plaintext_lvm(&oracle_layout()));
+        assert!(Distro::is_fs_crypt_detected(&oracle_layout()));
+    }
+
+    #[test]
+    fn unknown_or_encrypted_os_pv_keeps_ade_recovery() {
+        for part_type in ["8E00", "8300"] {
+            let parts = vec![
+                partition(1, "EF00", "vfat"),
+                partition(2, "8300", "ext4"),
+                partition(3, part_type, "crypt?"),
+            ];
+            assert!(Distro::is_fs_crypt_detected(&parts));
+            assert!(!Distro::can_probe_plaintext_lvm(&parts));
+        }
+        let mut parts = oracle_layout();
+        parts[3].fstype = "crypt?".to_string();
+        assert!(!Distro::can_probe_plaintext_lvm(&parts));
+        let mut parts = oracle_layout();
+        parts.push(partition(6, "8300", "crypt"));
+        assert!(!Distro::can_probe_plaintext_lvm(&parts));
+    }
+
+    #[test]
+    fn ordinary_plaintext_discovery_does_not_need_the_new_probe() {
+        let mut parts = oracle_layout();
+        parts.remove(0);
+        assert!(!Distro::can_probe_plaintext_lvm(&parts));
+        let mut parts = oracle_layout();
+        parts[0].part_type = "Unknown".to_string();
+        assert!(!Distro::can_probe_plaintext_lvm(&parts));
+    }
+
+    #[test]
+    fn only_the_single_target_bound_rootvg_is_selected() {
+        let report = "/dev/sdc5 rootvg target-uuid\n/dev/sda2 datavg host-uuid\n";
+        assert_eq!(
+            Distro::plaintext_volume_group("/dev/sdc5", report).unwrap(),
+            Some("target-uuid".to_string())
+        );
+        assert_eq!(
+            Distro::plaintext_volume_group("/dev/sda2", report).unwrap(),
+            None
+        );
+        for report in [
+            "",
+            "/dev/sdd5 rootvg other-uuid\n",
+            "/dev/sdc5 rootvg\n",
+            "/dev/sdc5 rootvg target-uuid\n/dev/sdd5 rootvg host-uuid\n",
+            "/dev/sdc5 rootvg target-uuid\n/dev/sdd5 rootvg target-uuid\n",
+            "/dev/sdc5 rootvg target-uuid\n/dev/sdc5 rootvg target-uuid\n",
+            "/dev/sdc5 rootvg invalid;uuid\n",
+        ] {
+            assert!(Distro::plaintext_volume_group("/dev/sdc5", report).is_err());
+        }
+    }
+
+    #[test]
+    fn inactive_rootlv_is_activated_by_verified_uuid_before_filesystem_probe() {
+        let commands = RefCell::new(Vec::new());
+        let ready = Distro::probe_plaintext_pv(
+            "/dev/sdc5",
+            "/dev/sdc5 rootvg target-uuid\n",
+            |program, args| {
+                commands
+                    .borrow_mut()
+                    .push((program.to_string(), args.join(" ")));
+                match program {
+                    "lvs" => Ok("  crashlv\n  rootlv\n".to_string()),
+                    "vgchange" => Ok(String::new()),
+                    "lsblk" => Ok("sdc5 part LVM2_member\nrootvg-rootlv lvm xfs\n".to_string()),
+                    _ => bail!("Unexpected command"),
+                }
+            },
+        )
+        .unwrap();
+        assert!(ready);
+        assert_eq!(
+            *commands.borrow(),
+            vec![
+                (
+                    "lvs".to_string(),
+                    "--noheadings -o lv_name --select vg_uuid=target-uuid".to_string()
+                ),
+                (
+                    "vgchange".to_string(),
+                    "-ay --select vg_uuid=target-uuid".to_string()
+                ),
+                (
+                    "lsblk".to_string(),
+                    "-ln /dev/sdc5 -o NAME,TYPE,FSTYPE".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn data_or_similarly_named_lvs_do_not_activate_a_group() {
+        for names in ["datalv\n", "rootlv-backup\n", "rootlv extra\n", ""] {
+            assert!(
+                !Distro::probe_plaintext_pv(
+                    "/dev/sdc5",
+                    "/dev/sdc5 rootvg target-uuid\n",
+                    |program, _| {
+                        assert_eq!(program, "lvs");
+                        Ok(names.to_string())
+                    },
+                )
+                .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn unrecognized_or_encrypted_root_is_not_plaintext_proof() {
+        assert!(Distro::contains_plaintext_root_lv(
+            "rootvg-rootlv lvm ext4\n"
+        ));
+        for details in [
+            "rootvg-rootlv lvm\n",
+            "rootvg-rootlv crypt xfs\n",
+            "rootvg-rootlv lvm crypto_LUKS\n",
+            "rootvg-rootlv lvm btrfs\n",
+            "rootvg-rootlv-backup lvm xfs\n",
+            "datavg-rootlv lvm xfs\n",
+            "",
+        ] {
+            assert!(!Distro::contains_plaintext_root_lv(details), "{details}");
+        }
+    }
+
+    #[test]
+    fn failed_lvm_or_filesystem_probes_are_not_silent_ade_fallbacks() {
+        for failing in ["lvs", "vgchange", "lsblk"] {
+            let result = Distro::probe_plaintext_pv(
+                "/dev/sdc5",
+                "/dev/sdc5 rootvg target-uuid\n",
+                |program, _| -> Result<String> {
+                    if program == failing {
+                        bail!("Probe failure");
+                    }
+                    Ok("rootlv\n".to_string())
+                },
+            );
+            assert!(result.is_err(), "{failing}");
+        }
+    }
+
+    #[test]
+    fn command_failure_and_missing_tools_are_errors() {
+        let failed =
+            Distro::discovery_command("sh", &["-c", "echo probe-denied >&2; exit 7"]).unwrap_err();
+        assert!(failed.to_string().contains("probe-denied"));
+        assert!(Distro::discovery_command("/alar-nonexistent-probe-command", &[]).is_err());
+    }
+
+    #[test]
+    fn explicit_ade_credentials_keep_existing_recovery_without_plaintext_probes() {
+        let cli = crate::cli::CliInfo {
+            ade_password: "fixture-passphrase".to_string(),
+            ..crate::cli::CliInfo::default()
+        };
+        assert!(
+            Distro::try_plaintext_lvm_discovery(&oracle_layout(), &cli)
+                .unwrap()
+                .is_none()
+        );
     }
 }

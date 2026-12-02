@@ -24,6 +24,28 @@ It has also the following features
 * A special action `chroot-cli` allows to fix things manually if the available action scripts aren't of the right choice. All things get setup automatically. The user gets automatically placed in a terminal belonging to the associated chroot session.
 This option can't be used together with 'az vm repair run'
 
+### Plaintext LVM disk discovery
+
+An unrecognized ancillary partition is not by itself proof of Azure Disk
+Encryption. Before taking the legacy ADE recovery path, ALAR can confirm an
+ordinary guest OS on a recognized plaintext LVM physical volume. This handles
+layouts with an unused partition before the boot, FAT EFI and LVM partitions,
+including Oracle Linux images.
+
+The additional probe requires the recovery device to contain the only PV of an
+unambiguous `rootvg`, an exact `rootlv` with an XFS/ext4 filesystem, and a
+successfully identified guest OS. Inactive groups are selected by their verified
+UUID, so discovery also works after a previous recovery deactivated the group.
+Legacy FAT EFI partitions are recognized from their actual EFI directory,
+inspected read-only. Conflicting VG names, multi-PV layouts and failed probes
+are reported explicitly, not treated as plaintext.
+
+Encrypted or unidentified LVM roots without that positive plaintext proof keep
+the existing ADE/BEK/password recovery path, including detached LUKS headers.
+No encryption-skip option, credential change or general encryption-classifier
+replacement is introduced. This narrowly supports the plaintext `rootvg/rootlv`
+layout; it does not add arbitrary multi-PV, multi-OS or encrypted-layout support.
+
 ### What actions are available
 #### fstab
 This action does strip off any lines in the `/etc/fstab` file which are not needed to boot a system. It makes a copy of the original file first. So, after the start of the OS the administrator is able to edit the fstab again and correct any errors which didn’t allow a reboot of the system before. This action provides the following additional functionality.
