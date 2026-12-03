@@ -148,7 +148,9 @@ fn create_rescue_bek_boot() -> Result<()> {
 }
 
 fn find_root_partition_number(partitions: &[PartInfo]) -> Result<i32> {
-    let root_device = partitions.iter().find(|part| part.fstype == "crypt?");
+    let root_device = partitions
+        .iter()
+        .find(|part| part.fstype == "crypt?");
     Ok(root_device
         .context("No confirmed ADE root partition was selected")?
         .number)
@@ -163,25 +165,19 @@ fn mount_bek_volume() -> Result<()> {
         }
         Err(e) => {
             error!("blkid raised an error : {e}");
-            error!(
-                "Please set the password manually and run ALAR with the option :  --ade-password <password>"
-            );
+            error!("Please set the password manually and run ALAR with the option :  --ade-password <password>");
             process::exit(1);
         }
     };
     if bek_volume.is_empty() {
         error!("There is no BEK VOLUME attached to the VM");
-        error!(
-            "Please get the password manually and run ALAR with the option :  --ade-password <password>"
-        );
+        error!("Please get the password manually and run ALAR with the option :  --ade-password <password>");
         process::exit(1);
     };
 
     mount::mount(bek_volume.trim(), constants::RESCUE_BEK, "", false)?;
     if !Path::new(constants::RESCUE_BEK_LINUX_PASS_PHRASE_FILE_NAME).exists() {
-        error!(
-            "The pass phrase file doesn't exist. Please restart the VM to get the file LinuxPassPhraseFileName automatically created."
-        );
+        error!("The pass phrase file doesn't exist. Please restart the VM to get the file LinuxPassPhraseFileName automatically created.");
         mount::umount(constants::RESCUE_BEK, false)?;
         process::exit(1);
     }
@@ -265,18 +261,14 @@ fn enable_encrypted_partition(
                 }
                 umount_boot_partition()?;
                 close_rescueencrypt()?;
-                telemetry::send_envelope(&telemetry::create_exception_envelope(
-                    telemetry::SeverityLevel::Error,
+                telemetry::send_envelope(&telemetry::create_exception_envelope(telemetry::SeverityLevel::Error,
                     "ALAR EXCEPTION",
-                    "Enabeling the encrypted device isn't possible.",
-                    "enable_encrypted_partition() -> cryptsetup luksOpen raised an error",
-                    cli_info,
-                    &distro::Distro::default(),
-                ))
-                .ok();
-                error!(
-                    "Error: Enabeling the encrypted device isn't possible. Please verify that the passphrase is correct. ALAR needs to stop."
-                );
+                     "Enabeling the encrypted device isn't possible.",
+                     "enable_encrypted_partition() -> cryptsetup luksOpen raised an error",
+                     cli_info,
+                     &distro::Distro::default(),
+                )).ok();
+                error!("Error: Enabeling the encrypted device isn't possible. Please verify that the passphrase is correct. ALAR needs to stop.");
                 process::exit(1);
             }
         }
@@ -284,18 +276,14 @@ fn enable_encrypted_partition(
             umount_bek_volume()?;
             umount_boot_partition()?;
             fs::remove_file(constants::RESCUE_TMP_LINUX_PASS_PHRASE_FILE_NAME)?;
-            error!(
-                "Error: Enabeling the encrypted device isn't possible. ALAR needs to stop. Error detail is: {e}"
-            );
-            telemetry::send_envelope(&telemetry::create_exception_envelope(
-                telemetry::SeverityLevel::Error,
+            error!("Error: Enabeling the encrypted device isn't possible. ALAR needs to stop. Error detail is: {e}");
+            telemetry::send_envelope(&telemetry::create_exception_envelope(telemetry::SeverityLevel::Error,
                 "ALAR EXCEPTION",
-                "Enabeling the encrypted device isn't possible.",
-                "enable_encrypted_partition() -> cryptsetup luksOpen raised an error",
-                cli_info,
-                &distro::Distro::default(),
-            ))
-            .ok();
+                 "Enabeling the encrypted device isn't possible.",
+                 "enable_encrypted_partition() -> cryptsetup luksOpen raised an error",
+                 cli_info,
+                 &distro::Distro::default(),
+            )).ok();
             process::exit(1);
         }
     }
