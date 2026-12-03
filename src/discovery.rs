@@ -1,0 +1,476 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the terms found in the LICENSE file in the root of this source tree.
+
+use crate::{cli::CliInfo, constants, distro::PartInfo, helper, mount};
+use anyhow::{Context, Result, bail};
+use log::info;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum RecoveryKind {
+    DiscoverOs,
+    Ade { boot_partition: i32 },
+}
+
+pub(crate) fn checked_output(program: &str, arguments: &[&str]) -> Result<String> {
+    let output = Command::new(program)
+        .args(arguments)
+        .output()
+        .with_context(|| format!("Cannot run {program} during disk discovery"))?;
+    if !output.status.success() {
+        bail!(
+            "{program} failed during disk discovery: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    String::from_utf8(output.stdout).context("Invalid disk-discovery command output")
+}
+
+fn filesystem_result(output: Output) -> Result<String> {
+    match output.status.code() {
+        Some(0) => {
+            let value =
+                String::from_utf8(output.stdout).context("Invalid filesystem probe output")?;
+            let fields: Vec<_> = value.split_whitespace().collect();
+            // blkid can succeed for partition metadata even when TYPE is absent.
+            if fields.is_empty() {
+                return Ok(String::new());
+            }
+            if fields.len() != 1
+                || !fields[0]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
+            {
+                bail!("Filesystem probe returned an ambiguous or invalid type");
+            }
+            Ok(fields[0].to_string())
+        }
+        Some(2) if output.stdout.is_empty() && output.stderr.is_empty() => Ok(String::new()),
+        _ => bail!(
+            "Filesystem probe failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+pub(crate) fn filesystem(device: &str) -> Result<String> {
+    let _readable =
+        fs::File::open(device).with_context(|| format!("Cannot read recovery device {device}"))?;
+    let output = Command::new("blkid")
+        .args(["-p", "-o", "value", "-s", "TYPE", "--", device])
+        .output()
+        .with_context(|| format!("Cannot probe recovery device {device}"))?;
+    filesystem_result(output).with_context(|| format!("Cannot identify filesystem on {device}"))
+}
+
+pub(crate) fn partition_type(value: &str) -> String {
+    match value.to_ascii_lowercase().as_str() {
+        "4f68bce3-e8cd-4db1-96e7-fbcaf984b709" => "8304",
+        "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" => "EF00",
+        "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f" | "0x82" => "8200",
+        "21686148-6449-6e6f-744e-656564454649" => "EF02",
+        "0fc63daf-8483-4772-8e79-3d69d8477de4" | "0x83" => "8300",
+        "e6d6d379-f507-44c2-a23c-238f2a3df928" | "0x8e" => "8E00",
+        "0x5" | "0x05" | "0xf" | "0x0f" | "0x85" => "extended",
+        "0x6" | "0x06" | "0xb" | "0x0b" | "0xc" | "0x0c" => "0700",
+        _ => return value.to_ascii_uppercase(),
+    }
+    .to_string()
+}
+
+pub(crate) fn non_filesystem(partition: &PartInfo) -> bool {
+    partition.fstype.is_empty()
+        || partition.fstype == "swap"
+        || matches!(partition.part_type.as_str(), "extended" | "EF02" | "0C01")
+}
+
+pub(crate) fn sgdisk_partitions(output: &str) -> Result<Vec<(String, String)>> {
+    let mut partitions = Vec::new();
+    for line in output.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields
+            .first()
+            .and_then(|value| value.parse::<i32>().ok())
+            .is_none()
+        {
+            continue;
+        }
+        if fields.len() < 6 {
+            bail!("Incomplete partition-table row: {line}");
+        }
+        if fields[0] == "0" {
+            bail!("Invalid partition number");
+        }
+        let kind = partition_type(fields[5]);
+        if !matches!(kind.as_str(), "extended" | "EF02" | "0C01") {
+            partitions.push((fields[0].to_string(), kind));
+        }
+    }
+    Ok(partitions)
+}
+
+fn select_recovery(
+    partitions: &mut [PartInfo],
+    headers: &[i32],
+    credentials: bool,
+) -> Result<RecoveryKind> {
+    let encrypted: Vec<_> = partitions
+        .iter()
+        .filter(|part| part.fstype == "crypto_LUKS")
+        .map(|part| part.number)
+        .collect();
+    if headers.is_empty() {
+        if !encrypted.is_empty() {
+            bail!(
+                "LUKS encryption detected without a supported ADE detached header; refusing plaintext recovery"
+            );
+        }
+        if credentials {
+            bail!("ADE credentials were supplied but no supported ADE detached header was found");
+        }
+        return Ok(RecoveryKind::DiscoverOs);
+    }
+    if headers.len() != 1 {
+        bail!("Multiple ADE boot headers found; cannot bind encrypted recovery");
+    }
+    let boot = headers[0];
+    let candidates: Vec<_> = partitions
+        .iter()
+        .filter(|part| {
+            part.number != boot
+                && matches!(part.part_type.as_str(), "8E00" | "8300" | "8304")
+                && (part.fstype.is_empty() || part.fstype == "crypto_LUKS")
+        })
+        .map(|part| part.number)
+        .collect();
+    if candidates.len() != 1 {
+        bail!("ADE header found but its encrypted root partition is missing or ambiguous");
+    }
+    let root = candidates[0];
+    for part in partitions.iter_mut().filter(|part| part.number == root) {
+        part.fstype = "crypt?".to_string();
+    }
+    Ok(RecoveryKind::Ade {
+        boot_partition: boot,
+    })
+}
+
+fn inspect_mounted_partition(root: &Path) -> Result<(bool, bool)> {
+    let efi = match fs::metadata(root.join("EFI")) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).context("Cannot inspect recovery EFI directory metadata"),
+    };
+    let header = root.join("luks/osluksheader");
+    match fs::symlink_metadata(&header) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((efi, false)),
+        Err(error) => Err(error).context("Cannot inspect ADE header metadata"),
+        Ok(metadata) => {
+            if (!metadata.is_file() && !metadata.file_type().is_symlink())
+                || !fs::canonicalize(&header)?.starts_with(fs::canonicalize(root)?)
+                || !fs::metadata(&header)?.is_file()
+            {
+                bail!("ADE header is not a regular file bound to the recovery partition");
+            }
+            let path = header.to_str().context("Invalid ADE header path")?;
+            checked_output("cryptsetup", &["isLuks", path])
+                .context("Invalid or unreadable ADE detached header")?;
+            Ok((efi, true))
+        }
+    }
+}
+
+fn existing_mount(device: &str) -> Result<Option<PathBuf>> {
+    #[derive(serde::Deserialize)]
+    struct MountTarget {
+        target: PathBuf,
+    }
+    #[derive(serde::Deserialize)]
+    struct Mounts {
+        filesystems: Vec<MountTarget>,
+    }
+    let output = Command::new("findmnt")
+        .args(["--json", "--list", "--output", "TARGET", "--source", device])
+        .output()
+        .context("Cannot inspect existing recovery mounts")?;
+    if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
+        return Ok(None);
+    }
+    if !output.status.success() {
+        bail!(
+            "Cannot inspect recovery mount: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let mut mounts: Mounts = serde_json::from_slice(&output.stdout)
+        .context("Invalid existing recovery mount inventory")?;
+    if mounts.filesystems.len() != 1 {
+        bail!("Recovery filesystem has multiple or unrecognized existing mounts");
+    }
+    Ok(mounts.filesystems.pop().map(|mount| mount.target))
+}
+
+pub(crate) fn recovery_kind(partitions: &mut [PartInfo], cli: &CliInfo) -> Result<RecoveryKind> {
+    let needs_header = partitions
+        .iter()
+        .any(|part| part.fstype.is_empty() || part.fstype == "crypto_LUKS")
+        || !cli.ade_password.is_empty();
+    let needs_efi = !partitions.iter().any(|part| part.part_type == "EF00")
+        && partitions.iter().any(|part| part.fstype == "vfat");
+    if !needs_header && !needs_efi {
+        return Ok(RecoveryKind::DiscoverOs);
+    }
+    mount::mkdir_assert()?;
+    let status = Command::new("mountpoint")
+        .args(["-q", constants::ASSERT_PATH])
+        .status()
+        .context("Cannot check the recovery discovery mountpoint")?;
+    if status.code() != Some(32) {
+        bail!("Recovery discovery mountpoint is in use or cannot be inspected");
+    }
+    let disk = helper::get_recovery_disk_path(cli);
+    let mut headers = Vec::new();
+    let mut efi_number = partitions
+        .iter()
+        .find(|part| part.part_type == "EF00")
+        .map(|part| part.number);
+    for part in partitions.iter_mut() {
+        let kind = part.fstype.as_str();
+        let inspect = (needs_header
+            && matches!(kind, "xfs" | "ext2" | "ext3" | "ext4" | "vfat" | "btrfs"))
+            || (needs_efi && kind == "vfat");
+        if !inspect {
+            continue;
+        }
+        let device = format!("{disk}{}", part.number);
+        let (efi, header) = if let Some(root) = existing_mount(&device)? {
+            inspect_mounted_partition(&root)?
+        } else {
+            let options = match kind {
+                "xfs" => "ro,norecovery,nouuid",
+                "ext3" | "ext4" => "ro,noload",
+                "btrfs" => "ro,nologreplay",
+                _ => "ro",
+            };
+            checked_output(
+                "mount",
+                &["-t", kind, "-o", options, &device, constants::ASSERT_PATH],
+            )
+            .with_context(|| format!("Cannot inspect known filesystem on {device} read-only"))?;
+            let inspected = inspect_mounted_partition(Path::new(constants::ASSERT_PATH));
+            let unmounted = checked_output("umount", &[constants::ASSERT_PATH]);
+            unmounted.context("Cannot unmount the recovery discovery filesystem")?;
+            inspected?
+        };
+        if header {
+            headers.push(part.number);
+        }
+        if kind == "vfat" && efi {
+            if efi_number.is_some_and(|number| number != part.number) {
+                bail!("Multiple recovery EFI partitions found");
+            }
+            part.part_type = "EF00".to_string();
+            efi_number = Some(part.number);
+            info!("Confirmed EFI filesystem on recovery partition {device}");
+        }
+    }
+    select_recovery(partitions, &headers, !cli.ade_password.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+    fn part(number: i32, kind: &str, fs: &str) -> PartInfo {
+        PartInfo {
+            number,
+            part_type: kind.to_string(),
+            fstype: fs.to_string(),
+            ..PartInfo::default()
+        }
+    }
+    fn output(code: i32, stdout: &str, stderr: &str) -> Output {
+        Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+    #[test]
+    fn unknown_filesystems_remain_unknown_and_errors_remain_errors() {
+        for code in [0, 2] {
+            assert_eq!(filesystem_result(output(code, "", "")).unwrap(), "");
+        }
+        for (code, out, err) in [
+            (0, "xfs ext4", ""),
+            (0, "crypt?", ""),
+            (2, "", "denied"),
+            (8, "ext4", "ambivalent"),
+            (4, "", "I/O error"),
+        ] {
+            assert!(filesystem_result(output(code, out, err)).is_err());
+        }
+        for kind in ["xfs", "ext4", "vfat", "LVM2_member", "crypto_LUKS", "swap"] {
+            assert_eq!(
+                filesystem_result(output(0, &format!("{kind}\n"), "")).unwrap(),
+                kind
+            );
+        }
+    }
+    #[test]
+    fn varied_plaintext_layouts_do_not_request_ade_from_unknown_partitions() {
+        for (root_type, root_fs) in [
+            ("8300", "ext4"),
+            ("8304", "xfs"),
+            ("8E00", "LVM2_member"),
+            ("8300", "btrfs"),
+        ] {
+            for unknown_number in [1, 4, 9, 17] {
+                let mut parts = vec![
+                    part(unknown_number, "8300", ""),
+                    part(20, root_type, root_fs),
+                    part(21, "8200", "swap"),
+                ];
+                assert_eq!(
+                    select_recovery(&mut parts, &[], false).unwrap(),
+                    RecoveryKind::DiscoverOs
+                );
+                assert_eq!(parts[0].fstype, "");
+                parts.reverse();
+                assert_eq!(
+                    select_recovery(&mut parts, &[], false).unwrap(),
+                    RecoveryKind::DiscoverOs
+                );
+            }
+        }
+    }
+    #[test]
+    fn no_os_proof_is_not_invented_by_an_unknown_only_inventory() {
+        let mut parts = vec![part(4, "8300", "")];
+        assert_eq!(
+            select_recovery(&mut parts, &[], false).unwrap(),
+            RecoveryKind::DiscoverOs
+        );
+        assert!(non_filesystem(&parts[0]));
+        assert!(parts.iter().all(|part| !part.contains_os));
+    }
+    #[test]
+    fn detached_header_selects_unknown_lvm_and_non_lvm_roots() {
+        for kind in ["8E00", "8300", "8304"] {
+            let mut parts = vec![part(2, "8300", "ext4"), part(7, kind, "")];
+            assert_eq!(
+                select_recovery(&mut parts, &[2], false).unwrap(),
+                RecoveryKind::Ade { boot_partition: 2 }
+            );
+            assert_eq!(parts[1].fstype, "crypt?");
+        }
+    }
+    #[test]
+    fn partition_type_alone_cannot_disambiguate_multiple_opaque_roots() {
+        let mut parts = vec![
+            part(1, "8300", ""),
+            part(2, "8300", "xfs"),
+            part(5, "8E00", ""),
+        ];
+        assert!(select_recovery(&mut parts, &[2], true).is_err());
+        assert!(parts.iter().all(|part| part.fstype != "crypt?"));
+    }
+    #[test]
+    fn missing_invalid_or_ambiguous_encryption_metadata_cannot_select_plaintext() {
+        let mut luks = vec![part(3, "8300", "crypto_LUKS")];
+        assert!(select_recovery(&mut luks, &[], false).is_err());
+        let mut unknown = vec![part(2, "8300", "ext4"), part(3, "8300", "")];
+        assert!(select_recovery(&mut unknown, &[], true).is_err());
+        assert!(select_recovery(&mut unknown, &[2, 4], false).is_err());
+        let mut multi = vec![
+            part(2, "8300", "ext4"),
+            part(3, "8E00", ""),
+            part(7, "8E00", ""),
+        ];
+        assert!(select_recovery(&mut multi, &[2], false).is_err());
+        let mut clear = vec![part(2, "8300", "ext4"), part(3, "8300", "xfs")];
+        assert!(select_recovery(&mut clear, &[2], false).is_err());
+    }
+    #[test]
+    fn partition_roles_and_high_partition_numbers_are_preserved() {
+        assert_eq!(partition_type("0x8e"), "8E00");
+        assert_eq!(partition_type("0x83"), "8300");
+        assert_eq!(partition_type("0x05"), "extended");
+        let parsed=sgdisk_partitions("Number Start End Size Code Name\n1 2048 4095 1024 KiB 8300 Linux\n7 8192 9000 404 KiB EF02 BIOS\n12 10000 20000 5 MiB 8E00 LVM\n").unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("1".to_string(), "8300".to_string()),
+                ("12".to_string(), "8E00".to_string())
+            ]
+        );
+        assert!(sgdisk_partitions("1 invalid\n").is_err());
+    }
+    #[test]
+    fn on_disk_luks_and_detached_header_share_the_confirmed_ade_marker() {
+        let mut parts = vec![part(2, "8300", "ext4"), part(8, "8300", "crypto_LUKS")];
+        assert_eq!(
+            select_recovery(&mut parts, &[2], false).unwrap(),
+            RecoveryKind::Ade { boot_partition: 2 }
+        );
+        assert_eq!(parts[1].fstype, "crypt?");
+    }
+    #[test]
+    fn non_filesystem_roles_are_not_os_mount_candidates() {
+        for item in [
+            part(1, "8300", ""),
+            part(3, "8200", "swap"),
+            part(4, "extended", ""),
+            part(7, "EF02", ""),
+            part(8, "0C01", ""),
+        ] {
+            assert!(non_filesystem(&item));
+        }
+        assert!(!non_filesystem(&part(2, "8300", "xfs")));
+    }
+    #[test]
+    fn filesystem_probe_does_not_infer_encryption_from_a_device_filename() {
+        let path = std::env::temp_dir().join(format!("alar-crypt-probe-{}", std::process::id()));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(65536).unwrap();
+        let result = filesystem(path.to_str().unwrap());
+        fs::remove_file(&path).unwrap();
+        assert_eq!(result.unwrap(), "");
+        assert!(filesystem(path.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn header_inspection_rejects_nonfiles_and_paths_outside_the_partition() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("alar-header-probe-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("luks")).unwrap();
+        assert_eq!(inspect_mounted_partition(&root).unwrap(), (false, false));
+        fs::create_dir(root.join("EFI")).unwrap();
+        assert_eq!(inspect_mounted_partition(&root).unwrap(), (true, false));
+        let header = root.join("luks/osluksheader");
+        fs::create_dir(&header).unwrap();
+        assert!(inspect_mounted_partition(&root).is_err());
+        fs::remove_dir(&header).unwrap();
+        symlink("/etc/os-release", &header).unwrap();
+        assert!(inspect_mounted_partition(&root).is_err());
+        fs::remove_file(&header).unwrap();
+        symlink(root.join("missing"), &header).unwrap();
+        assert!(inspect_mounted_partition(&root).is_err());
+        fs::remove_file(&header).unwrap();
+        fs::remove_dir(root.join("luks")).unwrap();
+        fs::remove_dir(root.join("EFI")).unwrap();
+        symlink("EFI", root.join("EFI")).unwrap();
+        assert!(inspect_mounted_partition(&root).is_err());
+        fs::remove_file(root.join("EFI")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}

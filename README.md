@@ -24,27 +24,31 @@ It has also the following features
 * A special action `chroot-cli` allows to fix things manually if the available action scripts aren't of the right choice. All things get setup automatically. The user gets automatically placed in a terminal belonging to the associated chroot session.
 This option can't be used together with 'az vm repair run'
 
-### Plaintext LVM disk discovery
+### Filesystem and encryption discovery
 
-An unrecognized ancillary partition is not by itself proof of Azure Disk
-Encryption. Before taking the legacy ADE recovery path, ALAR can confirm an
-ordinary guest OS on a recognized plaintext LVM physical volume. This handles
-layouts with an unused partition before the boot, FAT EFI and LVM partitions,
-including Oracle Linux images.
+An unknown filesystem is not evidence of Azure Disk Encryption. ALAR uses an
+uncached filesystem-signature probe and keeps unrecognized partitions distinct
+from positively identified filesystems. Without ADE evidence it searches known
+filesystems for a real OS; an unknown-only disk fails OS discovery rather than
+requesting a BEK or being declared plaintext. Swap, reserved and extended-container
+entries are not OS filesystem candidates. Unknown ancillary partitions are
+excluded from recovery only after a real guest OS has been identified.
 
-The additional probe requires the recovery device to contain the only PV of an
-unambiguous `rootvg`, an exact `rootlv` with an XFS/ext4 filesystem, and a
-successfully identified guest OS. Inactive groups are selected by their verified
-UUID, so discovery also works after a previous recovery deactivated the group.
-Legacy FAT EFI partitions are recognized from their actual EFI directory,
-inspected read-only. Conflicting VG names, multi-PV layouts and failed probes
-are reported explicitly, not treated as plaintext.
+ADE recovery requires a valid detached LUKS header on a readable boot filesystem
+and an unambiguous recovery-root partition. The actual header-bearing boot
+partition is carried into decryption and chroot setup rather than guessed from
+partition order.
+No recognized signature, partition name or volume name alone selects ADE.
+Invalid headers, failed probes, ambiguous encrypted roots and unsupported LUKS
+layouts fail explicitly; they are not treated as plaintext. Existing BEK and
+manual-password handling is retained after that classification.
 
-Encrypted or unidentified LVM roots without that positive plaintext proof keep
-the existing ADE/BEK/password recovery path, including detached LUKS headers.
-No encryption-skip option, credential change or general encryption-classifier
-replacement is introduced. This narrowly supports the plaintext `rootvg/rootlv`
-layout; it does not add arbitrary multi-PV, multi-OS or encrypted-layout support.
+Legacy FAT EFI partitions are recognized by their actual EFI directory through
+read-only inspection. Existing mounts are reused without unmounting them; new
+discovery mounts are read-only and unmounted after inspection. These detection changes do not add support for arbitrary
+LVM names, multi-OS layouts or encryption formats that the recovery code cannot
+mount. They remove the unknown-filesystem-to-ADE assumption, not the existing
+mounting constraints.
 
 ### What actions are available
 #### fstab

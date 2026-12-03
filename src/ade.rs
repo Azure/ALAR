@@ -14,7 +14,7 @@ use crate::distro::PartInfo;
 use crate::helper;
 use crate::mount;
 use crate::telemetry;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::debug;
 use log::error;
 use log::info;
@@ -37,12 +37,15 @@ fn is_mountpoint(mountdir: &str) -> Result<Mountpoint> {
 }
 
 fn has_lvm_partition(partitions: &[PartInfo]) -> bool {
-    partitions.iter().any(|part| part.part_type == "8E00")
+    partitions
+        .iter()
+        .any(|part| part.part_type == "8E00" && part.fstype == "crypt?")
 }
 
 pub(crate) fn prepare_ade_environment(
     cli_info: &mut CliInfo,
     partitions: &[PartInfo],
+    boot_partition: i32,
 ) -> Result<bool> {
     let is_repair_vm = helper::is_repair_vm_imds()?;
 
@@ -51,12 +54,12 @@ pub(crate) fn prepare_ade_environment(
             Ok(Mountpoint::Mounted) => {
                 // With this validation we are running in a vm_repair which has automatically mounted the encrypted disk
                 // ALAR requires to modify this setup
-                modify_existing_ade_setup(partitions, cli_info)?;
+                modify_existing_ade_setup(partitions, cli_info, boot_partition)?;
                 Ok(true)
             }
             Ok(Mountpoint::NotMounted) => {
                 // We are running in a vm_repair but the encrypted disk is not mounted. This condition may happen after a repair vm got restarted
-                mount_ade_manually(partitions, cli_info)?;
+                mount_ade_manually(partitions, cli_info, boot_partition)?;
                 Ok(true)
             }
             Err(e) => {
@@ -71,7 +74,7 @@ pub(crate) fn prepare_ade_environment(
             match read_pass_phrase_file() {
                 Ok(_) => {
                     // BEK device is available and the password can be read from it
-                    mount_ade_manually(partitions, cli_info)?;
+                    mount_ade_manually(partitions, cli_info, boot_partition)?;
                     Ok(true)
                 }
                 Err(e) => {
@@ -82,7 +85,7 @@ pub(crate) fn prepare_ade_environment(
             }
         } else {
             // The password is passed over to ALAR. We can use the password to mount the disk and proceed with the recovery process
-            mount_ade_manually(partitions, cli_info)?;
+            mount_ade_manually(partitions, cli_info, boot_partition)?;
             Ok(true)
         }
     }
@@ -92,7 +95,11 @@ pub(crate) fn prepare_ade_environment(
  The function modify_existing_ade_setup is used when ALAR is running in a repair VM context.
  This function relies on an existent BEK partition from which the password can be read.
 */
-fn modify_existing_ade_setup(partitions: &[PartInfo], cli_info: &mut CliInfo) -> Result<()> {
+fn modify_existing_ade_setup(
+    partitions: &[PartInfo],
+    cli_info: &mut CliInfo,
+    boot_partition: i32,
+) -> Result<()> {
     mount::umount(constants::INVESTIGATEROOT_DIR, true)?;
     if has_lvm_partition(partitions) {
         process::Command::new("vgchange")
@@ -105,15 +112,19 @@ fn modify_existing_ade_setup(partitions: &[PartInfo], cli_info: &mut CliInfo) ->
         .arg("osencrypt")
         .status()?;
 
-    enable_encrypted_partition(cli_info, partitions)?;
+    enable_encrypted_partition(cli_info, partitions, boot_partition)?;
     Ok(())
 }
 
-fn mount_ade_manually(partitions: &[PartInfo], cli_info: &mut CliInfo) -> Result<()> {
+fn mount_ade_manually(
+    partitions: &[PartInfo],
+    cli_info: &mut CliInfo,
+    boot_partition: i32,
+) -> Result<()> {
     info!("Mounting ADE encrypted disk manually");
     info!("Partitions: {:#?}", partitions);
 
-    enable_encrypted_partition(cli_info, partitions)?;
+    enable_encrypted_partition(cli_info, partitions, boot_partition)?;
     Ok(())
 }
 
@@ -136,21 +147,11 @@ fn create_rescue_bek_boot() -> Result<()> {
     Ok(())
 }
 
-fn find_root_partition_number(partitions: &[PartInfo]) -> i32 {
-    let root_device = partitions
-        .iter()
-        .find(|part| part.fstype.contains("crypt?"));
-    // unwrap is safe here because we know that there is a root partition
-    root_device.unwrap().number
-}
-
-fn find_boot_partition_number(partitions: &[PartInfo]) -> i32 {
-    let boot_partition = partitions
-        .iter()
-        .filter(|part| part.part_type != "EF00")
-        .find(|part| part.fstype != "crypt?");
-    // unwrap is safe here because we know that there is a boot partition
-    boot_partition.unwrap().number
+fn find_root_partition_number(partitions: &[PartInfo]) -> Result<i32> {
+    let root_device = partitions.iter().find(|part| part.fstype == "crypt?");
+    Ok(root_device
+        .context("No confirmed ADE root partition was selected")?
+        .number)
 }
 
 fn mount_bek_volume() -> Result<()> {
@@ -162,19 +163,25 @@ fn mount_bek_volume() -> Result<()> {
         }
         Err(e) => {
             error!("blkid raised an error : {e}");
-            error!("Please set the password manually and run ALAR with the option :  --ade-password <password>");
+            error!(
+                "Please set the password manually and run ALAR with the option :  --ade-password <password>"
+            );
             process::exit(1);
         }
     };
     if bek_volume.is_empty() {
         error!("There is no BEK VOLUME attached to the VM");
-        error!("Please get the password manually and run ALAR with the option :  --ade-password <password>");
+        error!(
+            "Please get the password manually and run ALAR with the option :  --ade-password <password>"
+        );
         process::exit(1);
     };
 
     mount::mount(bek_volume.trim(), constants::RESCUE_BEK, "", false)?;
     if !Path::new(constants::RESCUE_BEK_LINUX_PASS_PHRASE_FILE_NAME).exists() {
-        error!("The pass phrase file doesn't exist. Please restart the VM to get the file LinuxPassPhraseFileName automatically created.");
+        error!(
+            "The pass phrase file doesn't exist. Please restart the VM to get the file LinuxPassPhraseFileName automatically created."
+        );
         mount::umount(constants::RESCUE_BEK, false)?;
         process::exit(1);
     }
@@ -193,8 +200,7 @@ fn read_pass_phrase_file() -> Result<String> {
     Ok(pass_phrase_file)
 }
 
-fn mount_boot_partition(cli_info: &CliInfo, partitions: &[distro::PartInfo]) -> Result<()> {
-    let boot_partition_number = find_boot_partition_number(partitions);
+fn mount_boot_partition(cli_info: &CliInfo, boot_partition_number: i32) -> Result<()> {
     let boot_partition_path = helper::get_recovery_disk_path(cli_info);
     create_rescue_bek_boot()?;
     mount::mount(
@@ -219,14 +225,15 @@ fn create_pass_phrase_file(phrase: &str) -> Result<()> {
 fn enable_encrypted_partition(
     cli_info: &mut CliInfo,
     partitions: &[distro::PartInfo],
+    boot_partition: i32,
 ) -> Result<()> {
     let partition_path = helper::get_recovery_disk_path(cli_info);
-    let root_partiton_number = find_root_partition_number(partitions);
+    let root_partiton_number = find_root_partition_number(partitions)?;
 
     let command: String = if cli_info.ade_password.is_empty() {
         // we verified earlier that the BEK does exists and is readable
         mount_bek_volume()?;
-        mount_boot_partition(cli_info, partitions)?;
+        mount_boot_partition(cli_info, boot_partition)?;
         format!(
             "cryptsetup luksOpen --key-file {} --header {}/luks/osluksheader {}{} rescueencrypt",
             constants::RESCUE_BEK_LINUX_PASS_PHRASE_FILE_NAME,
@@ -236,7 +243,7 @@ fn enable_encrypted_partition(
         )
     } else {
         create_pass_phrase_file(&cli_info.ade_password)?;
-        mount_boot_partition(cli_info, partitions)?;
+        mount_boot_partition(cli_info, boot_partition)?;
         format!(
             "cryptsetup luksOpen --key-file {} --header {}/luks/osluksheader {}{} rescueencrypt",
             constants::RESCUE_TMP_LINUX_PASS_PHRASE_FILE_NAME,
@@ -258,14 +265,18 @@ fn enable_encrypted_partition(
                 }
                 umount_boot_partition()?;
                 close_rescueencrypt()?;
-                telemetry::send_envelope(&telemetry::create_exception_envelope(telemetry::SeverityLevel::Error,
+                telemetry::send_envelope(&telemetry::create_exception_envelope(
+                    telemetry::SeverityLevel::Error,
                     "ALAR EXCEPTION",
-                     "Enabeling the encrypted device isn't possible.",
-                     "enable_encrypted_partition() -> cryptsetup luksOpen raised an error",
-                     cli_info,
-                     &distro::Distro::default(),
-                )).ok();
-                error!("Error: Enabeling the encrypted device isn't possible. Please verify that the passphrase is correct. ALAR needs to stop.");
+                    "Enabeling the encrypted device isn't possible.",
+                    "enable_encrypted_partition() -> cryptsetup luksOpen raised an error",
+                    cli_info,
+                    &distro::Distro::default(),
+                ))
+                .ok();
+                error!(
+                    "Error: Enabeling the encrypted device isn't possible. Please verify that the passphrase is correct. ALAR needs to stop."
+                );
                 process::exit(1);
             }
         }
@@ -273,14 +284,18 @@ fn enable_encrypted_partition(
             umount_bek_volume()?;
             umount_boot_partition()?;
             fs::remove_file(constants::RESCUE_TMP_LINUX_PASS_PHRASE_FILE_NAME)?;
-            error!("Error: Enabeling the encrypted device isn't possible. ALAR needs to stop. Error detail is: {e}");
-            telemetry::send_envelope(&telemetry::create_exception_envelope(telemetry::SeverityLevel::Error,
+            error!(
+                "Error: Enabeling the encrypted device isn't possible. ALAR needs to stop. Error detail is: {e}"
+            );
+            telemetry::send_envelope(&telemetry::create_exception_envelope(
+                telemetry::SeverityLevel::Error,
                 "ALAR EXCEPTION",
-                 "Enabeling the encrypted device isn't possible.",
-                 "enable_encrypted_partition() -> cryptsetup luksOpen raised an error",
-                 cli_info,
-                 &distro::Distro::default(),
-            )).ok();
+                "Enabeling the encrypted device isn't possible.",
+                "enable_encrypted_partition() -> cryptsetup luksOpen raised an error",
+                cli_info,
+                &distro::Distro::default(),
+            ))
+            .ok();
             process::exit(1);
         }
     }
