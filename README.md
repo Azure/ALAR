@@ -50,6 +50,18 @@ LVM names, multi-OS layouts or encryption formats that the recovery code cannot
 mount. They remove the unknown-filesystem-to-ADE assumption, not the existing
 mounting constraints.
 
+For module ownership, the old-to-new behavior map, function contracts, mount
+side effects and validation scope, see the
+[discovery architecture and migration guide](DISCOVERY.md).
+
+Partition-type normalization remains partial, but ADE root selection does not
+require a particular Linux root/LVM type code. It rejects known reserved roles
+and requires one unknown/LUKS payload candidate beside a validated boot header.
+After unlocking, the actual decrypted signature determines filesystem versus
+LVM handling. Ordinary plaintext LVM retains its existing type/name constraints;
+ADE retains its existing volume-name and mounting constraints. This is not
+general support for every partition layout or encryption format.
+
 ### What actions are available
 #### fstab
 This action does strip off any lines in the `/etc/fstab` file which are not needed to boot a system. It makes a copy of the original file first. So, after the start of the OS the administrator is able to edit the fstab again and correct any errors which didn’t allow a reboot of the system before. This action provides the following additional functionality.

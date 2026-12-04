@@ -9,7 +9,7 @@ use crate::discovery::{self, RecoveryKind};
 use crate::helper;
 use crate::mount;
 use crate::telemetry;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use log::debug;
 use log::error;
 use log::info;
@@ -356,7 +356,9 @@ impl Distro {
                 continue;
             }
 
-            if partition.part_type.contains("8E00") && partition.fstype == "LVM2_member" {
+            if partition.fstype == "LVM2_member"
+                && (distro.is_ade || partition.part_type.contains("8E00"))
+            {
                 // Due to issues with RHEL above version 9.x we need to check whether the repair VM is allowed to use LVM based recovery disks
                 if !Self::is_repairvm_with_lvm_allowed() {
                     let _ = telemetry::send_envelope(&telemetry::create_exception_envelope(
@@ -520,11 +522,7 @@ impl Distro {
     }
 
     fn decrypted_filesystem() -> Result<String> {
-        let kind = Self::get_partition_filesystem(constants::ADE_OSENCRYPT_PATH)?;
-        if kind.is_empty() || kind.starts_with("crypto_") || kind == "swap" {
-            bail!("Decrypted recovery root has no supported filesystem signature");
-        }
-        Ok(kind)
+        discovery::decrypted_filesystem(constants::ADE_OSENCRYPT_PATH)
     }
 
     fn ade_set_no_lvm_partiton_fs(partitions: &mut [PartInfo]) -> Result<()> {
@@ -684,48 +682,28 @@ impl Distro {
                 process::exit(1);
             }
             false => {
-                // No error arm
-
                 distro.set_is_ade(true);
-                // if the crypt partition contains a LVM signature we need to import the volumegroup
-                partition_details
-                    .iter()
-                    .filter(|x| x.fstype == "crypt?")
-                    .for_each(|part| match part.part_type.as_str() {
-                        "8E00" => match ade::ade_importvg() {
-                            Ok(_) => {}
-                            Err(e) => {
-                                error!("Error importing ADE VG: {e}");
-                                process::exit(1);
-                            }
-                        },
-                        "8300" | "8304" => {}
-                        _ => {
-                            error!("Unknown partition type. ALAR is not able to proceed. Exiting.");
-                            process::exit(1);
-                        }
-                    });
             }
         }
     }
 
-    fn ade_prepare_lv(partition_details: &mut [PartInfo], distro: &mut Distro) {
+    fn ade_prepare_lv(partition_details: &mut [PartInfo], distro: &mut Distro) -> Result<()> {
         info!(
             "ADE is enabled. Collecting LV details from the ADE disk if an LVM signature is found."
         );
         let crypt_partition: &mut PartInfo = partition_details
             .iter_mut()
             .find(|part| part.fstype == "crypt?")
-            .unwrap();
+            .context("No confirmed ADE root partition was selected")?;
 
-        // if the partition is not a LVM partition we don't need to proceed
-        if !crypt_partition.part_type.contains("8E00") {
-            info!("No LVM partition found on the ADE disk.");
-            return;
-        } else {
-            crypt_partition.fstype = "LVM2_member".to_string();
-            distro.is_lvm = true;
+        if Self::decrypted_filesystem()? != "LVM2_member" {
+            info!("No LVM signature found on the decrypted ADE root.");
+            return Ok(());
         }
+
+        ade::ade_importvg()?;
+        crypt_partition.fstype = "LVM2_member".to_string();
+        distro.is_lvm = true;
 
         let mut lv: Vec<LogicalVolume> = Vec::new();
 
@@ -764,6 +742,7 @@ impl Distro {
             "LV partition collected on the ADE eneabled disk/partition: {:#?}",
             &partition_details
         );
+        Ok(())
     }
 
     fn set_is_ade(&mut self, is_ade: bool) {
@@ -792,7 +771,10 @@ impl Distro {
                     &mut distro,
                     boot_partition,
                 );
-                Self::ade_prepare_lv(&mut partition_details, &mut distro);
+                Self::ade_prepare_lv(&mut partition_details, &mut distro).unwrap_or_else(|error| {
+                    error!("Cannot prepare the decrypted ADE root: {error:#}");
+                    process::exit(1);
+                });
             }
             RecoveryKind::DiscoverOs => {
                 if partition_details

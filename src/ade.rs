@@ -9,6 +9,7 @@ use std::process::Command;
 
 use crate::cli::CliInfo;
 use crate::constants;
+use crate::discovery;
 use crate::distro;
 use crate::distro::PartInfo;
 use crate::helper;
@@ -34,12 +35,6 @@ fn is_mountpoint(mountdir: &str) -> Result<Mountpoint> {
         true => Ok(Mountpoint::Mounted),
         false => Ok(Mountpoint::NotMounted),
     }
-}
-
-fn has_lvm_partition(partitions: &[PartInfo]) -> bool {
-    partitions
-        .iter()
-        .any(|part| part.part_type == "8E00" && part.fstype == "crypt?")
 }
 
 pub(crate) fn prepare_ade_environment(
@@ -100,17 +95,12 @@ fn modify_existing_ade_setup(
     cli_info: &mut CliInfo,
     boot_partition: i32,
 ) -> Result<()> {
+    let is_lvm = discovery::decrypted_filesystem("/dev/mapper/osencrypt")? == "LVM2_member";
     mount::umount(constants::INVESTIGATEROOT_DIR, true)?;
-    if has_lvm_partition(partitions) {
-        process::Command::new("vgchange")
-            .arg("-an")
-            .arg(constants::RESCUE_ROOTVG)
-            .status()?;
+    if is_lvm {
+        discovery::checked_output("vgchange", &["-an", constants::RESCUE_ROOTVG])?;
     }
-    process::Command::new("cryptsetup")
-        .arg("close")
-        .arg("osencrypt")
-        .status()?;
+    discovery::checked_output("cryptsetup", &["close", "osencrypt"])?;
 
     enable_encrypted_partition(cli_info, partitions, boot_partition)?;
     Ok(())

@@ -1,6 +1,24 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the terms found in the LICENSE file in the root of this source tree.
 
+//! Signature probing and recovery-path selection before guest OS identification.
+//!
+//! This module inspects filesystem/partition metadata and supported detached
+//! headers. It does not identify a distro, activate LVM, decrypt data, repair
+//! filesystems or execute actions; those remain in `distro`, `ade` and chroot code.
+//! [`RecoveryKind::DiscoverOs`] requests an OS search, not proof of plaintext.
+//!
+//! Inspection can normalize legacy EFI roles and assign the legacy `crypt?`
+//! marker to a uniquely selected ADE candidate. Header structure and candidate
+//! selection do not prove that a key works or that decrypted content is an OS.
+//!
+//! Partition-type normalization is incomplete. ADE does not require a root-type
+//! allowlist; the decrypted signature determines filesystem versus LVM handling.
+//! Ordinary plaintext LVM and existing volume names retain their constraints.
+//!
+//! See the repository's `DISCOVERY.md` for the upstream-to-current behavior map,
+//! function contracts, inspection side effects, errors and validation boundaries.
+
 use crate::{cli::CliInfo, constants, distro::PartInfo, helper, mount};
 use anyhow::{Context, Result, bail};
 use log::info;
@@ -10,12 +28,16 @@ use std::{
     process::{Command, Output},
 };
 
+/// Workflow choice; neither variant substitutes for subsequent OS validation.
 #[derive(Debug, PartialEq)]
 pub(crate) enum RecoveryKind {
+    /// Continue ordinary OS discovery without claiming the disk is plaintext.
     DiscoverOs,
+    /// Use the inspected header-bearing boot partition and the marked root candidate.
     Ade { boot_partition: i32 },
 }
 
+/// Require a successful command and UTF-8 stdout; every nonzero exit is an error.
 pub(crate) fn checked_output(program: &str, arguments: &[&str]) -> Result<String> {
     let output = Command::new(program)
         .args(arguments)
@@ -57,6 +79,10 @@ fn filesystem_result(output: Output) -> Result<String> {
     }
 }
 
+/// Probe uncached filesystem TYPE, keeping absent signatures distinct from errors.
+///
+/// Empty TYPE with exit 0 can mean partition metadata only; empty stdout/stderr
+/// with exit 2 also means unknown. Neither result implies encryption.
 pub(crate) fn filesystem(device: &str) -> Result<String> {
     let _readable =
         fs::File::open(device).with_context(|| format!("Cannot read recovery device {device}"))?;
@@ -67,6 +93,19 @@ pub(crate) fn filesystem(device: &str) -> Result<String> {
     filesystem_result(output).with_context(|| format!("Cannot identify filesystem on {device}"))
 }
 
+/// Require a mountable root filesystem or an LVM PV after successful decryption.
+pub(crate) fn decrypted_filesystem(device: &str) -> Result<String> {
+    let kind = filesystem(device)?;
+    match kind.as_str() {
+        "xfs" | "ext2" | "ext3" | "ext4" | "btrfs" | "LVM2_member" => Ok(kind),
+        _ => bail!("Decrypted recovery root has an unknown or unsupported signature: {kind:?}"),
+    }
+}
+
+/// Normalize known partition-role identifiers, not per-device or filesystem UUIDs.
+///
+/// Unmapped values are preserved in uppercase. This table is not exhaustive and
+/// does not make an unfamiliar type acceptable to every downstream recovery path.
 pub(crate) fn partition_type(value: &str) -> String {
     match value.to_ascii_lowercase().as_str() {
         "4f68bce3-e8cd-4db1-96e7-fbcaf984b709" => "8304",
@@ -82,12 +121,14 @@ pub(crate) fn partition_type(value: &str) -> String {
     .to_string()
 }
 
+/// Identify the current entries skipped during OS search and trimmed after OS proof.
 pub(crate) fn non_filesystem(partition: &PartInfo) -> bool {
     partition.fstype.is_empty()
         || partition.fstype == "swap"
         || matches!(partition.part_type.as_str(), "extended" | "EF02" | "0C01")
 }
 
+/// Parse numeric table rows without the old six-partition/leading-digit limit.
 pub(crate) fn sgdisk_partitions(output: &str) -> Result<Vec<(String, String)>> {
     let mut partitions = Vec::new();
     for line in output.lines() {
@@ -142,7 +183,10 @@ fn select_recovery(
         .iter()
         .filter(|part| {
             part.number != boot
-                && matches!(part.part_type.as_str(), "8E00" | "8300" | "8304")
+                && !matches!(
+                    part.part_type.as_str(),
+                    "EF00" | "EF02" | "0C01" | "extended" | "8200"
+                )
                 && (part.fstype.is_empty() || part.fstype == "crypto_LUKS")
         })
         .map(|part| part.number)
@@ -184,7 +228,7 @@ fn inspect_mounted_partition(root: &Path) -> Result<(bool, bool)> {
     }
 }
 
-fn existing_mount(device: &str) -> Result<Option<PathBuf>> {
+fn mount_target_result(output: Output) -> Result<Option<PathBuf>> {
     #[derive(serde::Deserialize)]
     struct MountTarget {
         target: PathBuf,
@@ -193,10 +237,6 @@ fn existing_mount(device: &str) -> Result<Option<PathBuf>> {
     struct Mounts {
         filesystems: Vec<MountTarget>,
     }
-    let output = Command::new("findmnt")
-        .args(["--json", "--list", "--output", "TARGET", "--source", device])
-        .output()
-        .context("Cannot inspect existing recovery mounts")?;
     if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
         return Ok(None);
     }
@@ -214,6 +254,19 @@ fn existing_mount(device: &str) -> Result<Option<PathBuf>> {
     Ok(mounts.filesystems.pop().map(|mount| mount.target))
 }
 
+fn mount_target(selector: &str, path: &str) -> Result<Option<PathBuf>> {
+    let output = Command::new("findmnt")
+        .args(["--json", "--list", "--output", "TARGET", selector, path])
+        .output()
+        .context("Cannot inspect recovery mounts")?;
+    mount_target_result(output)
+}
+
+/// Inspect fresh signature inventory and select ordinary discovery or supported ADE.
+///
+/// May update legacy EFI roles and the selected root's in-memory marker. Newly
+/// mounted inspection filesystems are read-only and unmounted; existing mounts
+/// are reused unchanged. Any error must abort recovery, not select a fallback.
 pub(crate) fn recovery_kind(partitions: &mut [PartInfo], cli: &CliInfo) -> Result<RecoveryKind> {
     let needs_header = partitions
         .iter()
@@ -225,12 +278,8 @@ pub(crate) fn recovery_kind(partitions: &mut [PartInfo], cli: &CliInfo) -> Resul
         return Ok(RecoveryKind::DiscoverOs);
     }
     mount::mkdir_assert()?;
-    let status = Command::new("mountpoint")
-        .args(["-q", constants::ASSERT_PATH])
-        .status()
-        .context("Cannot check the recovery discovery mountpoint")?;
-    if status.code() != Some(32) {
-        bail!("Recovery discovery mountpoint is in use or cannot be inspected");
+    if mount_target("--mountpoint", constants::ASSERT_PATH)?.is_some() {
+        bail!("Recovery discovery mountpoint is in use");
     }
     let disk = helper::get_recovery_disk_path(cli);
     let mut headers = Vec::new();
@@ -247,7 +296,7 @@ pub(crate) fn recovery_kind(partitions: &mut [PartInfo], cli: &CliInfo) -> Resul
             continue;
         }
         let device = format!("{disk}{}", part.number);
-        let (efi, header) = if let Some(root) = existing_mount(&device)? {
+        let (efi, header) = if let Some(root) = mount_target("--source", &device)? {
             inspect_mounted_partition(&root)?
         } else {
             let options = match kind {
@@ -298,6 +347,33 @@ mod tests {
             status: ExitStatus::from_raw(code << 8),
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+    #[test]
+    fn mount_inventory_distinguishes_absence_from_busy_and_probe_errors() {
+        assert_eq!(mount_target_result(output(1, "", "")).unwrap(), None);
+        assert_eq!(
+            mount_target_result(output(
+                0,
+                r#"{"filesystems":[{"target":"/tmp/assert"}]}"#,
+                ""
+            ))
+            .unwrap(),
+            Some(PathBuf::from("/tmp/assert"))
+        );
+        for (code, stdout, stderr) in [
+            (1, "", "permission denied"),
+            (1, "/tmp/assert", ""),
+            (32, "", ""),
+            (0, "invalid JSON", ""),
+            (0, r#"{"filesystems":[]}"#, ""),
+            (
+                0,
+                r#"{"filesystems":[{"target":"/one"},{"target":"/two"}]}"#,
+                "",
+            ),
+        ] {
+            assert!(mount_target_result(output(code, stdout, stderr)).is_err());
         }
     }
     #[test]
@@ -360,7 +436,15 @@ mod tests {
     }
     #[test]
     fn detached_header_selects_unknown_lvm_and_non_lvm_roots() {
-        for kind in ["8E00", "8300", "8304"] {
+        for kind in [
+            "8E00",
+            "8300",
+            "8304",
+            "8305",
+            "0700",
+            "b921b045-1df0-41c3-af44-4c6f280d3fae",
+            "unmapped",
+        ] {
             let mut parts = vec![part(2, "8300", "ext4"), part(7, kind, "")];
             assert_eq!(
                 select_recovery(&mut parts, &[2], false).unwrap(),
@@ -378,6 +462,27 @@ mod tests {
         ];
         assert!(select_recovery(&mut parts, &[2], true).is_err());
         assert!(parts.iter().all(|part| part.fstype != "crypt?"));
+        parts[0].part_type = "unmapped".to_string();
+        assert!(select_recovery(&mut parts, &[2], false).is_err());
+        assert!(parts.iter().all(|part| part.fstype != "crypt?"));
+    }
+    #[test]
+    fn ade_does_not_select_reserved_entries_or_a_clear_payload_from_type_alone() {
+        let mut parts = vec![
+            part(2, "8300", "ext4"),
+            part(7, "unmapped", ""),
+            part(9, "8E00", "xfs"),
+        ];
+        for kind in ["EF00", "EF02", "0C01", "extended", "8200"] {
+            parts.push(part(parts.len() as i32 + 20, kind, ""));
+        }
+        assert_eq!(
+            select_recovery(&mut parts, &[2], false).unwrap(),
+            RecoveryKind::Ade { boot_partition: 2 }
+        );
+        assert_eq!(parts[1].fstype, "crypt?");
+        assert_eq!(parts[2].fstype, "xfs");
+        assert!(parts[3..].iter().all(|part| part.fstype.is_empty()));
     }
     #[test]
     fn missing_invalid_or_ambiguous_encryption_metadata_cannot_select_plaintext() {
@@ -442,8 +547,10 @@ mod tests {
             .unwrap();
         file.set_len(65536).unwrap();
         let result = filesystem(path.to_str().unwrap());
+        let decrypted = decrypted_filesystem(path.to_str().unwrap());
         fs::remove_file(&path).unwrap();
         assert_eq!(result.unwrap(), "");
+        assert!(decrypted.is_err());
         assert!(filesystem(path.to_str().unwrap()).is_err());
     }
 
