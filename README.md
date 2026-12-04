@@ -24,6 +24,44 @@ It has also the following features
 * A special action `chroot-cli` allows to fix things manually if the available action scripts aren't of the right choice. All things get setup automatically. The user gets automatically placed in a terminal belonging to the associated chroot session.
 This option can't be used together with 'az vm repair run'
 
+### Filesystem and encryption discovery
+
+An unknown filesystem is not evidence of Azure Disk Encryption. ALAR uses an
+uncached filesystem-signature probe and keeps unrecognized partitions distinct
+from positively identified filesystems. Without ADE evidence it searches known
+filesystems for a real OS; an unknown-only disk fails OS discovery rather than
+requesting a BEK or being declared plaintext. Swap, reserved and extended-container
+entries are not OS filesystem candidates. Unknown ancillary partitions are
+excluded from recovery only after a real guest OS has been identified.
+
+ADE recovery requires a valid detached LUKS header on a readable boot filesystem
+and an unambiguous recovery-root partition. The actual header-bearing boot
+partition is carried into decryption and chroot setup rather than guessed from
+partition order.
+No recognized signature, partition name or volume name alone selects ADE.
+Invalid headers, failed probes, ambiguous encrypted roots and unsupported LUKS
+layouts fail explicitly; they are not treated as plaintext. Existing BEK and
+manual-password handling is retained after that classification.
+
+Legacy FAT EFI partitions are recognized by their actual EFI directory through
+read-only inspection. Existing mounts are reused without unmounting them; new
+discovery mounts are read-only and unmounted after inspection. These detection changes do not add support for arbitrary
+LVM names, multi-OS layouts or encryption formats that the recovery code cannot
+mount. They remove the unknown-filesystem-to-ADE assumption, not the existing
+mounting constraints.
+
+For module ownership, the old-to-new behavior map, function contracts, mount
+side effects and validation scope, see the
+[discovery architecture and migration guide](DISCOVERY.md).
+
+Partition-type normalization remains partial, but ADE root selection does not
+require a particular Linux root/LVM type code. It rejects known reserved roles
+and requires one unknown/LUKS payload candidate beside a validated boot header.
+After unlocking, the actual decrypted signature determines filesystem versus
+LVM handling. Ordinary plaintext LVM retains its existing type/name constraints;
+ADE retains its existing volume-name and mounting constraints. This is not
+general support for every partition layout or encryption format.
+
 ### What actions are available
 #### fstab
 This action does strip off any lines in the `/etc/fstab` file which are not needed to boot a system. It makes a copy of the original file first. So, after the start of the OS the administrator is able to edit the fstab again and correct any errors which didn’t allow a reboot of the system before. This action provides the following additional functionality.

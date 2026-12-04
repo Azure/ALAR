@@ -5,14 +5,14 @@ use crate::ade;
 use crate::cli;
 use crate::cli::CliInfo;
 use crate::constants;
+use crate::discovery::{self, RecoveryKind};
 use crate::helper;
 use crate::mount;
 use crate::telemetry;
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use log::debug;
 use log::error;
 use log::info;
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::{
     fs,
@@ -20,7 +20,7 @@ use std::{
     process::{self},
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct PartInfo {
     pub(crate) number: i32,
     pub(crate) part_type: String,
@@ -54,6 +54,7 @@ pub(crate) struct Distro {
     pub(crate) distro_name_version: DistroNameVersion,
     pub(crate) cli_info: CliInfo,
     pub(crate) is_ade: bool,
+    pub(crate) ade_boot_partition: Option<i32>,
     pub(crate) is_lvm: bool,
     pub(crate) architecture: Architecture,
 }
@@ -147,114 +148,42 @@ impl Distro {
     }
 
     fn get_partitions_and_types(disk_path: &str) -> Vec<(String, String)> {
-        let mut partition_numbers_types: Vec<(String, String)> = Vec::with_capacity(6);
-        let uuid_type_map = HashMap::from([
-            (
-                "4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
-                "Linux Root Partition 0x8304",
-            ),
-            (
-                "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
-                "EFI System Partition 0xEF00",
-            ),
-            ("0657fd6d-a4ab-43c4-84e5-0933c84b4f4f", "Linux Swap 0x8200"),
-            (
-                "21686148-6449-6e6f-744e-656564454649",
-                "Basic Boot Partition 0xEF02",
-            ),
-            (
-                "0fc63daf-8483-4772-8e79-3d69d8477de4",
-                "Linux Filesystem Data 0x8300",
-            ),
-            (
-                "e6d6d379-f507-44c2-a23c-238f2a3df928",
-                "Logical Volume Manager 0x8E00",
-            ),
-        ]);
-
-        // Need to remove the partition suffix for NVMe or NBD disks as the partition type detection commands expect the disk path without the suffix
-        let disk_path = if let Some(suffix_stripped) = disk_path.strip_suffix('p') {
-            debug!(
-                "Detected NVMe or NBD disk. Removing 'p' suffix for partition type detection commands."
-            );
-            suffix_stripped
-        } else {
-            disk_path
-        };
-
-        match Path::new("/usr/sbin/sgdisk").try_exists() {
-            Ok(_is_present @ true) => {
-                debug!("sgdisk is present on the system.");
-                let command = format!(
-                    "sgdisk {disk_path} -p | tail -n6 | grep -E \"^ *[1,2,3,4,5,6]\" | grep -v EF02 | sed 's/[ ]\\+/ /g;s/^[ \t]*//' "
-                );
-                match helper::run_fun(&command) {
-                    Ok(partitions) => {
-                        for line in partitions.lines() {
-                            let fields = Self::split_fields(line);
-                            let partition_number = fields[0].to_string();
-                            let partition_type = fields[5].to_string();
-                            partition_numbers_types.push((partition_number, partition_type));
-                        }
-                        debug!(
-                            "Partition numbers and types collected via sgdisk: {:#?}",
-                            &partition_numbers_types
-                        );
-                        partition_numbers_types
+        let disk_path = disk_path.strip_suffix('p').unwrap_or(disk_path);
+        let result = (|| -> Result<Vec<(String, String)>> {
+            if Path::new("/usr/sbin/sgdisk").try_exists()? {
+                let output = discovery::checked_output("sgdisk", &[disk_path, "-p"])?;
+                discovery::sgdisk_partitions(&output)
+            } else {
+                let output = discovery::checked_output(
+                    "partx",
+                    &[
+                        "--show",
+                        "--raw",
+                        "--noheadings",
+                        "--output",
+                        "NR,TYPE",
+                        disk_path,
+                    ],
+                )?;
+                let mut partitions = Vec::new();
+                for line in output.lines() {
+                    let fields = Self::split_fields(line);
+                    if fields.len() != 2 || !fields[0].parse::<i32>().is_ok_and(|number| number > 0)
+                    {
+                        bail!("Invalid partx partition row: {line}");
                     }
-                    Err(e) => {
-                        error!(
-                            "Error getting disk info for disk {} with the help of sgdisk : {}. ALAR is not able to proceed. Exiting.",
-                            disk_path, e
-                        );
-                        process::exit(1);
+                    let kind = discovery::partition_type(&fields[1]);
+                    if !matches!(kind.as_str(), "extended" | "EF02" | "0C01") {
+                        partitions.push((fields[0].clone(), kind));
                     }
                 }
+                Ok(partitions)
             }
-            Ok(_is_present @ false) => {
-                debug!("sgdisk is not present on the system. Falling back to partx.");
-                // The command constucted below will list partition numbers and types excluding the BOOT partition
-                let command = format!(
-                    "partx {disk_path} -gs -o NR,TYPE | grep -v 21686148-6449-6e6f-744e-656564454649"
-                );
-                match helper::run_fun(&command) {
-                    Ok(partitions) => {
-                        for line in partitions.lines() {
-                            let fields: Vec<String> = Self::split_fields(line);
-                            let partition_number = fields[0].to_string();
-                            let partition_type = fields[1].to_string();
-                            partition_numbers_types.push((
-                                partition_number,
-                                uuid_type_map
-                                    .get(partition_type.as_str())
-                                    .to_owned()
-                                    .unwrap_or(&"Unknown")
-                                    .to_string(),
-                            ));
-                        }
-                        debug!(
-                            "Partition numbers and types collected via partx: {:#?}",
-                            &partition_numbers_types
-                        );
-                        partition_numbers_types
-                    }
-                    Err(e) => {
-                        error!(
-                            "Error getting disk info for disk {} with the help of parted : {}. ALAR is not able to proceed. Exiting.",
-                            disk_path, e
-                        );
-                        process::exit(1);
-                    }
-                }
-            }
-            Err(e) => {
-                error!(
-                    "Error checking for sgdisk presence: {} A general error occured. ALAR is not able to proceed. Exiting.",
-                    e
-                );
-                process::exit(1);
-            }
-        }
+        })();
+        result.unwrap_or_else(|error| {
+            error!("Cannot inspect recovery partition table: {error:#}");
+            process::exit(1);
+        })
     }
 
     fn get_relevant_recover_partition_information(cli_info: &CliInfo) -> Vec<(String, String)> {
@@ -305,31 +234,7 @@ impl Distro {
     }
 
     pub(crate) fn get_partition_filesystem(partition_path: &str) -> Result<String> {
-        // Need to remove the partition suffix for NVMe or NBD disks as the partition type detection commands expect the disk path without the suffix
-        let partition_path = if let Some(suffix_stripped) = partition_path.strip_suffix('p') {
-            debug!(
-                "Detected NVMe or NBD disk. Removing 'p' suffix for partition type detection commands."
-            );
-            suffix_stripped
-        } else {
-            partition_path
-        };
-
-        let command = format!("file -sL {}", partition_path);
-        let command_output_string = helper::run_fun(&command)?.to_lowercase();
-
-        match command_output_string.as_str() {
-            s if s.contains("xfs") => Ok("xfs".to_string()),
-            s if s.contains("ext4") => Ok("ext4".to_string()),
-            s if s.contains("ext2") => Ok("ext2".to_string()),
-            s if s.contains("ext3") => Ok("ext3".to_string()),
-            s if s.contains("lvm2") => Ok("LVM2_member".to_string()),
-            s if s.contains("btrfs") => Ok("btrfs".to_string()),
-            s if s.contains("zfs") => Ok("zfs".to_string()),
-            s if s.contains("crypt") => Ok("crypt".to_string()),
-            s if s.contains("fat") => Ok("vfat".to_string()),
-            _ => Ok("".to_string()),
-        }
+        discovery::filesystem(partition_path.strip_suffix('p').unwrap_or(partition_path))
     }
 
     fn get_partition_details(cli_info: &CliInfo) -> Vec<PartInfo> {
@@ -341,14 +246,8 @@ impl Distro {
             let part_type = partition_type.to_string();
 
             let partition_path = format!("{}{}", helper::get_recovery_disk_path(cli_info), number);
-            let mut partition_fstype = if let Ok(pfs) =
-                Self::get_partition_filesystem(&partition_path)
-            {
-                pfs
-            } else {
-                error!(
-                    "Not able to determine the partition filesystem. ALAR is not able to proceed. Exiting."
-                );
+            let partition_fstype = Self::get_partition_filesystem(&partition_path).unwrap_or_else(|error| {
+                error!("Cannot identify recovery partition filesystem: {error:#}");
                 let _ = telemetry::send_envelope(&telemetry::create_exception_envelope(
                     telemetry::SeverityLevel::Error,
                     "ALAR EXCEPTION",
@@ -358,14 +257,7 @@ impl Distro {
                     &Distro::default(),
                 ));
                 process::exit(1);
-            };
-
-            // An empty filesystem info is a hint that the partition is usual encrypted if ADE is in use
-            if partition_fstype.is_empty() {
-                partition_fstype = "crypt?".to_string();
-            } else {
-                partition_fstype = partition_fstype.trim().to_string();
-            }
+            });
 
             recover_partitions.push(PartInfo {
                 number,
@@ -384,12 +276,9 @@ impl Distro {
         distro: &mut Distro,
     ) {
         let mut lv: Vec<LogicalVolume> = Vec::new();
-        // The command 'vgchange -ay' is required to make the logical volumes available which are residing on the partition. i
-        // Otherwise we won't be able to get details on those logical volumes.
-        let _ = helper::run_cmd("vgchange -ay");
 
         part.iter_mut()
-            .filter(|lvm| lvm.part_type.contains("8E00"))
+            .filter(|lvm| lvm.part_type.contains("8E00") && lvm.fstype == "LVM2_member")
             .for_each(|part| {
                 let lvm_partition = format!(
                     "{}{}",
@@ -462,12 +351,14 @@ impl Distro {
 
         // cycling through each of the partitions to figure out what sort of partition we do have
         for partition in partitions {
-            // EFI part no need to check
-            if partition.part_type.contains("EF00") {
+            // Non-filesystem entries remain unknown until a real guest OS is found.
+            if discovery::non_filesystem(partition) || partition.part_type.contains("EF00") {
                 continue;
             }
 
-            if partition.part_type.contains("8E00") && partition.fstype == "LVM2_member" {
+            if partition.fstype == "LVM2_member"
+                && (distro.is_ade || partition.part_type.contains("8E00"))
+            {
                 // Due to issues with RHEL above version 9.x we need to check whether the repair VM is allowed to use LVM based recovery disks
                 if !Self::is_repairvm_with_lvm_allowed() {
                     let _ = telemetry::send_envelope(&telemetry::create_exception_envelope(
@@ -532,8 +423,10 @@ impl Distro {
                 // If the partition is marked as 'crypt?' the partition path needs to be corrected
                 "crypt?" => {
                     let partition_path = constants::ADE_OSENCRYPT_PATH;
-                    let fstype =
-                        Self::get_partition_filesystem(partition_path).unwrap_or("xfs".to_string());
+                    let fstype = Self::decrypted_filesystem().unwrap_or_else(|error| {
+                        error!("Cannot identify decrypted root filesystem: {error:#}");
+                        process::exit(1);
+                    });
                     debug!("Filesystem type for the encrypted partition is: {}", fstype);
 
                     match mount::fsck_partition(partition_path) {
@@ -628,15 +521,15 @@ impl Distro {
         None
     }
 
-    fn ade_set_no_lvm_partiton_fs(partitions: &mut [PartInfo]) {
-        // This will only affect the partitions which are marked as 'crypt?' as this is an indicator for an encrypted partition.
-        partitions
-            .iter_mut()
-            .filter(|partition| partition.fstype == "crypt?")
-            .for_each(|part| {
-                part.fstype = Self::get_partition_filesystem(constants::ADE_OSENCRYPT_PATH)
-                    .unwrap_or("xfs".to_string());
-            });
+    fn decrypted_filesystem() -> Result<String> {
+        discovery::decrypted_filesystem(constants::ADE_OSENCRYPT_PATH)
+    }
+
+    fn ade_set_no_lvm_partiton_fs(partitions: &mut [PartInfo]) -> Result<()> {
+        for part in partitions.iter_mut().filter(|part| part.fstype == "crypt?") {
+            part.fstype = Self::decrypted_filesystem()?;
+        }
+        Ok(())
     }
 
     fn read_distro_name_version_from_lv(
@@ -769,12 +662,13 @@ impl Distro {
         None
     }
 
-    fn is_fs_crypt_detected(partitions: &[PartInfo]) -> bool {
-        partitions.iter().any(|part| part.fstype == "crypt?")
-    }
-
-    fn enable_ade(cli_info: &mut CliInfo, partition_details: &mut [PartInfo], distro: &mut Distro) {
-        match ade::prepare_ade_environment(cli_info, partition_details).is_err() {
+    fn enable_ade(
+        cli_info: &mut CliInfo,
+        partition_details: &mut [PartInfo],
+        distro: &mut Distro,
+        boot_partition: i32,
+    ) {
+        match ade::prepare_ade_environment(cli_info, partition_details, boot_partition).is_err() {
             true => {
                 error!("Error preparing ADE environment. ALAR is not able to proceed. Exiting.");
                 let _ = telemetry::send_envelope(&telemetry::create_exception_envelope(
@@ -788,48 +682,28 @@ impl Distro {
                 process::exit(1);
             }
             false => {
-                // No error arm
-
                 distro.set_is_ade(true);
-                // if the crypt partition contains a LVM signature we need to import the volumegroup
-                partition_details
-                    .iter()
-                    .filter(|x| x.fstype == "crypt?")
-                    .for_each(|part| match part.part_type.as_str() {
-                        "8E00" => match ade::ade_importvg() {
-                            Ok(_) => {}
-                            Err(e) => {
-                                error!("Error importing ADE VG: {e}");
-                                process::exit(1);
-                            }
-                        },
-                        "8300" => {}
-                        _ => {
-                            error!("Unknown partition type. ALAR is not able to proceed. Exiting.");
-                            process::exit(1);
-                        }
-                    });
             }
         }
     }
 
-    fn ade_prepare_lv(partition_details: &mut [PartInfo], distro: &mut Distro) {
+    fn ade_prepare_lv(partition_details: &mut [PartInfo], distro: &mut Distro) -> Result<()> {
         info!(
             "ADE is enabled. Collecting LV details from the ADE disk if an LVM signature is found."
         );
         let crypt_partition: &mut PartInfo = partition_details
             .iter_mut()
             .find(|part| part.fstype == "crypt?")
-            .unwrap();
+            .context("No confirmed ADE root partition was selected")?;
 
-        // if the partition is not a LVM partition we don't need to proceed
-        if !crypt_partition.part_type.contains("8E00") {
-            info!("No LVM partition found on the ADE disk.");
-            return;
-        } else {
-            crypt_partition.fstype = "LVM2_member".to_string();
-            distro.is_lvm = true;
+        if Self::decrypted_filesystem()? != "LVM2_member" {
+            info!("No LVM signature found on the decrypted ADE root.");
+            return Ok(());
         }
+
+        ade::ade_importvg()?;
+        crypt_partition.fstype = "LVM2_member".to_string();
+        distro.is_lvm = true;
 
         let mut lv: Vec<LogicalVolume> = Vec::new();
 
@@ -868,6 +742,7 @@ impl Distro {
             "LV partition collected on the ADE eneabled disk/partition: {:#?}",
             &partition_details
         );
+        Ok(())
     }
 
     fn set_is_ade(&mut self, is_ade: bool) {
@@ -882,20 +757,34 @@ impl Distro {
             &partition_details
         );
 
-        // at this point is is still not determined whether, if the fs_type is crypt, the disk needs to manually decrypted
-        if Self::is_fs_crypt_detected(&partition_details) {
-            /*
-               The ADE disk gets decrypted and if we find an LVM signature we need to import the VG.
-               Also, the LV on it get determined.
-            */
-            Self::enable_ade(cli_info, &mut partition_details, &mut distro);
-            Self::ade_prepare_lv(&mut partition_details, &mut distro);
-        } else {
-            /*
-               No encrypted disk got detected.
-               It is also required to determine the LVs on the disk.
-            */
-            Self::build_logical_volume_details(&mut partition_details, cli_info, &mut distro);
+        let recovery =
+            discovery::recovery_kind(&mut partition_details, cli_info).unwrap_or_else(|error| {
+                error!("Cannot classify recovery disk: {error:#}");
+                process::exit(1);
+            });
+        match recovery {
+            RecoveryKind::Ade { boot_partition } => {
+                distro.ade_boot_partition = Some(boot_partition);
+                Self::enable_ade(
+                    cli_info,
+                    &mut partition_details,
+                    &mut distro,
+                    boot_partition,
+                );
+                Self::ade_prepare_lv(&mut partition_details, &mut distro).unwrap_or_else(|error| {
+                    error!("Cannot prepare the decrypted ADE root: {error:#}");
+                    process::exit(1);
+                });
+            }
+            RecoveryKind::DiscoverOs => {
+                if partition_details
+                    .iter()
+                    .any(|part| part.part_type == "8E00" && part.fstype == "LVM2_member")
+                {
+                    let _ = helper::run_cmd("vgchange -ay");
+                }
+                Self::build_logical_volume_details(&mut partition_details, cli_info, &mut distro);
+            }
         }
 
         let distro_name = match Self::what_distro_name_version(
@@ -937,7 +826,11 @@ impl Distro {
             }
         };
         // Correct the filesystem for a non LVM ADE disk
-        Self::ade_set_no_lvm_partiton_fs(&mut partition_details);
+        Self::ade_set_no_lvm_partiton_fs(&mut partition_details).unwrap_or_else(|error| {
+            error!("Cannot identify decrypted root filesystem: {error:#}");
+            process::exit(1);
+        });
+        partition_details.retain(|part| !discovery::non_filesystem(part));
 
         // What is the architecture of the system to be recovered?
         match std::env::consts::ARCH {
