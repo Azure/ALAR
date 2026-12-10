@@ -15,9 +15,9 @@ recover_suse() {
 		local candidate
 		local candidate_ctime
 
-		for candidate in /boot/vmlinux*; do
+		for candidate in /boot/vmlinux-* /boot/vmlinuz-* /boot/Image-*; do
 			[[ -e "$candidate" ]] || continue
-			candidate_ctime=$(stat -c %W "$candidate" 2>/dev/null) || continue
+			candidate_ctime=$(stat -c %W "$candidate") || return $?
 			if [[ -z "$latest_file" || "$candidate_ctime" -gt "$latest_ctime" ]]; then
 				latest_file="$candidate"
 				latest_ctime="$candidate_ctime"
@@ -25,31 +25,31 @@ recover_suse() {
 		done
 	
 		if [[ -z "$latest_file" ]]; then
-			echo "No kernel file found in /boot. Aborting! Get a valid kernel installed and try again."
-			exit 1
+			echo "No kernel file found in /boot. Aborting! Get a valid kernel installed and try again." >&2
+			return 1
 		fi	
 
 		basename "$latest_file"
 	}
 
-	KERNFILE=$(latest_kernel_file)
+	KERNFILE=$(latest_kernel_file) || return $?
+	case "$KERNFILE" in
+		vmlinux-*.gz|vmlinux-*.xz|vmlinux-*.zst)
+			KERNFILE="${KERNFILE%.*}"
+			;;
+	esac
 
-	# Set these vars up first, for var scope. If ${KERNFILE} is garbage we'll fix them in the if|fi block below
-	KERNVER="${KERNFILE%-*}"
-	KERNVER="${KERNVER#vmlinux-}"
-	KERNBASE="${KERNFILE##*-}"
-	KERNBASE="${KERNBASE%.gz}"
-
-
-	INITRD=$(echo $KERNFILE | sed 's/vmlinux/initrd/')
+	KERNVER="${KERNFILE#*-}"
+	INITRD="initrd-${KERNVER}"
 	# Get sure that all required modules are loaded
 	# Add some extra modules to the initrd, they are required to read the EFI partition or if QEMU is used to run a VM.
-	RET=$(grep -q hv_vmbus /lib/modules/${KERNVER}-${KERNBASE}/modules.builtin 2>/dev/null; echo $?)
+	# /var may be an unmounted Btrfs subvolume; ALAR prepares /tmp in the chroot.
+	RET=$(grep -q hv_vmbus "/lib/modules/${KERNVER}/modules.builtin" 2>/dev/null; echo $?)
 	if [[ ${RET} -eq 1 ]]; then
-		dracut -f -v -a qemu --add-drivers " vfat hv_vmbus hv_netvsc hv_storvsc " /boot/$INITRD --kver ${KERNVER}-$KERNBASE
+		dracut -f -v -a qemu --tmpdir /tmp --add-drivers " vfat hv_vmbus hv_netvsc hv_storvsc " "/boot/$INITRD" --kver "$KERNVER"
 	else
-		dracut -f -v -a qemu --add-drivers " vfat " /boot/$INITRD --kver ${KERNVER}-$KERNBASE	
-	fi
+		dracut -f -v -a qemu --tmpdir /tmp --add-drivers " vfat " "/boot/$INITRD" --kver "$KERNVER"
+	fi || return $?
 	grub2-mkconfig -o /boot/grub2/grub.cfg
 }
 
@@ -138,7 +138,7 @@ if [[ "$isRedHat" == "true" ]]; then
 fi
 
 if [[ "$isSuse" == "true" ]]; then
-	recover_suse
+	recover_suse || exit $?
 fi
 
 if [[ "$isUbuntu" == "true" ]]; then
