@@ -9,7 +9,7 @@ use crate::distro::PartInfo;
 use crate::helper;
 use crate::mount;
 use crate::telemetry;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::debug;
 use std::collections::HashMap;
 use std::env;
@@ -185,6 +185,22 @@ pub fn set_environment(
     }
 }
 
+fn boot_partition(distro: &distro::Distro) -> Result<Option<&PartInfo>> {
+    if let Some(number) = distro.ade_boot_partition {
+        return Ok(Some(
+            distro
+                .partitions
+                .iter()
+                .find(|part| part.number == number)
+                .context("The confirmed ADE boot partition is missing from recovery")?,
+        ));
+    }
+    Ok(distro
+        .partitions
+        .iter()
+        .find(|part| !part.contains_os && part.part_type != "EF00"))
+}
+
 fn mount_required_partitions<'a>(
     distro: &'a distro::Distro,
     cli: &cli::CliInfo,
@@ -205,10 +221,7 @@ fn mount_required_partitions<'a>(
         partitions.insert("efi", efi_part);
     }
 
-    let boot_part = distro
-        .partitions
-        .iter()
-        .find(|partition| !partition.contains_os && partition.part_type != "EF00");
+    let boot_part = boot_partition(distro)?;
     if let Some(boot_part) = boot_part {
         partitions.insert("boot", boot_part);
     }
@@ -385,4 +398,47 @@ fn mkdir_support_filesystems() -> Result<()> {
         fs::create_dir_all(format!("{}/{}", constants::RESCUE_ROOT, fs))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_ade_boot_is_not_reselected_from_partition_order() {
+        let mut distro = distro::Distro {
+            ade_boot_partition: Some(7),
+            is_ade: true,
+            partitions: vec![
+                PartInfo {
+                    number: 1,
+                    part_type: "8300".into(),
+                    fstype: "ext4".into(),
+                    ..PartInfo::default()
+                },
+                PartInfo {
+                    number: 7,
+                    part_type: "8300".into(),
+                    fstype: "xfs".into(),
+                    ..PartInfo::default()
+                },
+                PartInfo {
+                    number: 9,
+                    part_type: "8300".into(),
+                    fstype: "ext4".into(),
+                    contains_os: true,
+                    ..PartInfo::default()
+                },
+            ],
+            ..distro::Distro::default()
+        };
+        assert_eq!(boot_partition(&distro).unwrap().unwrap().number, 7);
+        distro.partitions.reverse();
+        assert_eq!(boot_partition(&distro).unwrap().unwrap().number, 7);
+        distro.partitions.retain(|part| part.number != 7);
+        assert!(boot_partition(&distro).is_err());
+        distro.ade_boot_partition = None;
+        distro.is_ade = false;
+        assert_eq!(boot_partition(&distro).unwrap().unwrap().number, 1);
+    }
 }

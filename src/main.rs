@@ -5,6 +5,7 @@ mod action;
 mod ade;
 mod cli;
 mod constants;
+mod discovery;
 mod distro;
 mod helper;
 mod mount;

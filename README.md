@@ -24,6 +24,25 @@ It has also the following features
 * A special action `chroot-cli` allows to fix things manually if the available action scripts aren't of the right choice. All things get setup automatically. The user gets automatically placed in a terminal belonging to the associated chroot session.
 This option can't be used together with 'az vm repair run'
 
+### Filesystem and encryption discovery
+
+1. **Probe the disk.** ALAR uses uncached `blkid` to read filesystem signatures.
+   No signature means unknown, not encrypted. Read-only inspection can also
+   identify legacy FAT EFI partitions by their `EFI` directory.
+2. **Choose the recovery path.** Without ADE evidence, ALAR looks for the guest
+   OS on recognized filesystem or LVM candidates. ADE requires a valid
+   detached LUKS header on a readable boot filesystem and exactly one eligible
+   root partition. Failed probes, invalid headers, unsupported LUKS layouts,
+   and ambiguous roots stop recovery rather than falling back to plaintext.
+3. **Verify the ADE root.** ALAR checks the key before dismantling an existing
+   unlocked mount. After unlock, it uses the decrypted signature to distinguish
+   a filesystem from LVM and searches only the selected payload for the OS.
+
+The [discovery guide](DISCOVERY.md) covers mount handling, layout limits, and
+[validation](https://github.com/Azure/ALAR/pull/41): 32 x86_64 and ARM64 guest
+cases (including one framework-only control), 96 action runs, 64 repaired boots,
+and separate live ADE checks.
+
 ### What actions are available
 #### fstab
 This action does strip off any lines in the `/etc/fstab` file which are not needed to boot a system. It makes a copy of the original file first. So, after the start of the OS the administrator is able to edit the fstab again and correct any errors which didn’t allow a reboot of the system before. This action provides the following additional functionality.

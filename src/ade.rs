@@ -3,18 +3,19 @@
 
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::process::Command;
 
 use crate::cli::CliInfo;
 use crate::constants;
+use crate::discovery;
 use crate::distro;
 use crate::distro::PartInfo;
 use crate::helper;
 use crate::mount;
 use crate::telemetry;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::debug;
 use log::error;
 use log::info;
@@ -36,13 +37,10 @@ fn is_mountpoint(mountdir: &str) -> Result<Mountpoint> {
     }
 }
 
-fn has_lvm_partition(partitions: &[PartInfo]) -> bool {
-    partitions.iter().any(|part| part.part_type == "8E00")
-}
-
 pub(crate) fn prepare_ade_environment(
     cli_info: &mut CliInfo,
     partitions: &[PartInfo],
+    boot_partition: i32,
 ) -> Result<bool> {
     let is_repair_vm = helper::is_repair_vm_imds()?;
 
@@ -51,12 +49,12 @@ pub(crate) fn prepare_ade_environment(
             Ok(Mountpoint::Mounted) => {
                 // With this validation we are running in a vm_repair which has automatically mounted the encrypted disk
                 // ALAR requires to modify this setup
-                modify_existing_ade_setup(partitions, cli_info)?;
+                modify_existing_ade_setup(partitions, cli_info, boot_partition)?;
                 Ok(true)
             }
             Ok(Mountpoint::NotMounted) => {
                 // We are running in a vm_repair but the encrypted disk is not mounted. This condition may happen after a repair vm got restarted
-                mount_ade_manually(partitions, cli_info)?;
+                mount_ade_manually(partitions, cli_info, boot_partition)?;
                 Ok(true)
             }
             Err(e) => {
@@ -71,7 +69,7 @@ pub(crate) fn prepare_ade_environment(
             match read_pass_phrase_file() {
                 Ok(_) => {
                     // BEK device is available and the password can be read from it
-                    mount_ade_manually(partitions, cli_info)?;
+                    mount_ade_manually(partitions, cli_info, boot_partition)?;
                     Ok(true)
                 }
                 Err(e) => {
@@ -82,7 +80,7 @@ pub(crate) fn prepare_ade_environment(
             }
         } else {
             // The password is passed over to ALAR. We can use the password to mount the disk and proceed with the recovery process
-            mount_ade_manually(partitions, cli_info)?;
+            mount_ade_manually(partitions, cli_info, boot_partition)?;
             Ok(true)
         }
     }
@@ -92,28 +90,32 @@ pub(crate) fn prepare_ade_environment(
  The function modify_existing_ade_setup is used when ALAR is running in a repair VM context.
  This function relies on an existent BEK partition from which the password can be read.
 */
-fn modify_existing_ade_setup(partitions: &[PartInfo], cli_info: &mut CliInfo) -> Result<()> {
+fn modify_existing_ade_setup(
+    partitions: &[PartInfo],
+    cli_info: &mut CliInfo,
+    boot_partition: i32,
+) -> Result<()> {
+    enable_encrypted_partition(cli_info, partitions, boot_partition, true)?;
+    let is_lvm = discovery::decrypted_filesystem("/dev/mapper/osencrypt")? == "LVM2_member";
     mount::umount(constants::INVESTIGATEROOT_DIR, true)?;
-    if has_lvm_partition(partitions) {
-        process::Command::new("vgchange")
-            .arg("-an")
-            .arg(constants::RESCUE_ROOTVG)
-            .status()?;
+    if is_lvm {
+        discovery::checked_output("vgchange", &["-an", constants::RESCUE_ROOTVG])?;
     }
-    process::Command::new("cryptsetup")
-        .arg("close")
-        .arg("osencrypt")
-        .status()?;
+    discovery::checked_output("cryptsetup", &["close", "osencrypt"])?;
 
-    enable_encrypted_partition(cli_info, partitions)?;
+    enable_encrypted_partition(cli_info, partitions, boot_partition, false)?;
     Ok(())
 }
 
-fn mount_ade_manually(partitions: &[PartInfo], cli_info: &mut CliInfo) -> Result<()> {
+fn mount_ade_manually(
+    partitions: &[PartInfo],
+    cli_info: &mut CliInfo,
+    boot_partition: i32,
+) -> Result<()> {
     info!("Mounting ADE encrypted disk manually");
     info!("Partitions: {:#?}", partitions);
 
-    enable_encrypted_partition(cli_info, partitions)?;
+    enable_encrypted_partition(cli_info, partitions, boot_partition, false)?;
     Ok(())
 }
 
@@ -136,21 +138,13 @@ fn create_rescue_bek_boot() -> Result<()> {
     Ok(())
 }
 
-fn find_root_partition_number(partitions: &[PartInfo]) -> i32 {
+pub(crate) fn find_root_partition_number(partitions: &[PartInfo]) -> Result<i32> {
     let root_device = partitions
         .iter()
-        .find(|part| part.fstype.contains("crypt?"));
-    // unwrap is safe here because we know that there is a root partition
-    root_device.unwrap().number
-}
-
-fn find_boot_partition_number(partitions: &[PartInfo]) -> i32 {
-    let boot_partition = partitions
-        .iter()
-        .filter(|part| part.part_type != "EF00")
-        .find(|part| part.fstype != "crypt?");
-    // unwrap is safe here because we know that there is a boot partition
-    boot_partition.unwrap().number
+        .find(|part| part.fstype == "crypt?");
+    Ok(root_device
+        .context("No confirmed ADE root partition was selected")?
+        .number)
 }
 
 fn mount_bek_volume() -> Result<()> {
@@ -193,22 +187,23 @@ fn read_pass_phrase_file() -> Result<String> {
     Ok(pass_phrase_file)
 }
 
-fn mount_boot_partition(cli_info: &CliInfo, partitions: &[distro::PartInfo]) -> Result<()> {
-    let boot_partition_number = find_boot_partition_number(partitions);
-    let boot_partition_path = helper::get_recovery_disk_path(cli_info);
+fn mount_boot_partition(cli_info: &CliInfo, boot_partition_number: i32) -> Result<(PathBuf, bool)> {
+    let boot_partition_path = format!(
+        "{}{}",
+        helper::get_recovery_disk_path(cli_info),
+        boot_partition_number
+    );
+    if let Some(existing) = discovery::existing_mount(&boot_partition_path)? {
+        return Ok((existing, false));
+    }
+    let filesystem = discovery::filesystem(&boot_partition_path)?;
     create_rescue_bek_boot()?;
-    mount::mount(
-        &format!("{}{}", boot_partition_path, boot_partition_number),
+    discovery::mount_read_only(
+        &boot_partition_path,
         constants::RESCUE_BEK_BOOT,
-        "",
-        false,
+        &filesystem,
     )?;
-    Ok(())
-}
-
-fn umount_boot_partition() -> Result<()> {
-    mount::umount(constants::RESCUE_BEK_BOOT, false)?;
-    Ok(())
+    Ok((PathBuf::from(constants::RESCUE_BEK_BOOT), true))
 }
 
 fn create_pass_phrase_file(phrase: &str) -> Result<()> {
@@ -219,45 +214,61 @@ fn create_pass_phrase_file(phrase: &str) -> Result<()> {
 fn enable_encrypted_partition(
     cli_info: &mut CliInfo,
     partitions: &[distro::PartInfo],
+    boot_partition: i32,
+    test_key_only: bool,
 ) -> Result<()> {
     let partition_path = helper::get_recovery_disk_path(cli_info);
-    let root_partiton_number = find_root_partition_number(partitions);
+    let root_partiton_number = find_root_partition_number(partitions)?;
 
-    let command: String = if cli_info.ade_password.is_empty() {
+    let key_file = if cli_info.ade_password.is_empty() {
         // we verified earlier that the BEK does exists and is readable
         mount_bek_volume()?;
-        mount_boot_partition(cli_info, partitions)?;
-        format!(
-            "cryptsetup luksOpen --key-file {} --header {}/luks/osluksheader {}{} rescueencrypt",
-            constants::RESCUE_BEK_LINUX_PASS_PHRASE_FILE_NAME,
-            constants::RESCUE_BEK_BOOT,
-            partition_path,
-            root_partiton_number
-        )
+        constants::RESCUE_BEK_LINUX_PASS_PHRASE_FILE_NAME
     } else {
         create_pass_phrase_file(&cli_info.ade_password)?;
-        mount_boot_partition(cli_info, partitions)?;
-        format!(
-            "cryptsetup luksOpen --key-file {} --header {}/luks/osluksheader {}{} rescueencrypt",
-            constants::RESCUE_TMP_LINUX_PASS_PHRASE_FILE_NAME,
-            constants::RESCUE_BEK_BOOT,
-            partition_path,
-            root_partiton_number
-        )
+        constants::RESCUE_TMP_LINUX_PASS_PHRASE_FILE_NAME
     };
 
-    match process::Command::new("sh").arg("-c").arg(&command).status() {
+    let status = (|| -> Result<process::ExitStatus> {
+        let (boot_root, owns_boot_mount) = mount_boot_partition(cli_info, boot_partition)?;
+        let mut command = Command::new("cryptsetup");
+        command.arg("luksOpen");
+        if test_key_only {
+            command.arg("--test-passphrase");
+        }
+        command
+            .args(["--key-file", key_file, "--header"])
+            .arg(boot_root.join("luks/osluksheader"))
+            .arg(format!("{partition_path}{root_partiton_number}"));
+        if !test_key_only {
+            command.arg("rescueencrypt");
+        }
+        let status = command
+            .status()
+            .context("Cannot execute cryptsetup to open the recovery root");
+        if owns_boot_mount {
+            mount::umount(constants::RESCUE_BEK_BOOT, false)?;
+        }
+        status
+    })();
+    let key_cleanup = if cli_info.ade_password.is_empty() {
+        umount_bek_volume()
+    } else {
+        if !test_key_only || !status.as_ref().is_ok_and(|status| status.success()) {
+            cli_info.clear_password();
+        }
+        fs::remove_file(constants::RESCUE_TMP_LINUX_PASS_PHRASE_FILE_NAME)
+            .context("Cannot remove the temporary ADE passphrase file")
+    };
+    key_cleanup?;
+
+    match status {
         Ok(status) => {
             debug!("luksopen status: {}", &status);
             if status.success() {
                 debug!("luksopen success");
             } else {
                 debug!("luksopen failed");
-                if cli_info.ade_password.is_empty() {
-                    umount_bek_volume()?;
-                }
-                umount_boot_partition()?;
-                close_rescueencrypt()?;
                 telemetry::send_envelope(&telemetry::create_exception_envelope(telemetry::SeverityLevel::Error,
                     "ALAR EXCEPTION",
                      "Enabeling the encrypted device isn't possible.",
@@ -270,9 +281,6 @@ fn enable_encrypted_partition(
             }
         }
         Err(e) => {
-            umount_bek_volume()?;
-            umount_boot_partition()?;
-            fs::remove_file(constants::RESCUE_TMP_LINUX_PASS_PHRASE_FILE_NAME)?;
             error!("Error: Enabeling the encrypted device isn't possible. ALAR needs to stop. Error detail is: {e}");
             telemetry::send_envelope(&telemetry::create_exception_envelope(telemetry::SeverityLevel::Error,
                 "ALAR EXCEPTION",
@@ -284,15 +292,6 @@ fn enable_encrypted_partition(
             process::exit(1);
         }
     }
-    umount_boot_partition()?;
-    if cli_info.ade_password.is_empty() {
-        umount_bek_volume()?;
-    } else {
-        // for security reasons we have to clear the ADE password
-        cli_info.clear_password();
-        fs::remove_file(constants::RESCUE_TMP_LINUX_PASS_PHRASE_FILE_NAME)?;
-    }
-
     Ok(())
 }
 
@@ -361,4 +360,55 @@ pub(crate) fn close_rescueencrypt() -> Result<()> {
     })?;
 
     Ok(())
+}
+
+pub(crate) fn probe_owned_recovery_root() -> Result<String> {
+    close_on_failed_probe(
+        discovery::decrypted_filesystem(constants::ADE_OSENCRYPT_PATH),
+        close_rescueencrypt,
+    )
+}
+
+fn close_on_failed_probe(
+    signature: Result<String>,
+    close: impl FnOnce() -> Result<()>,
+) -> Result<String> {
+    signature.map_err(|probe_error| match close() {
+        Ok(()) => probe_error,
+        Err(close_error) => probe_error.context(format!(
+            "Cannot close the newly opened recovery mapping: {close_error:#}"
+        )),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    #[test]
+    fn rejected_owned_root_closes_mapping_and_preserves_probe_error() {
+        let mut mapping_open = true;
+        let error = close_on_failed_probe(Err(anyhow!("unsupported signature")), || {
+            mapping_open = false;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!mapping_open);
+        assert_eq!(error.to_string(), "unsupported signature");
+
+        let error = close_on_failed_probe(Err(anyhow!("probe failed")), || {
+            Err(anyhow!("mapping busy"))
+        })
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("probe failed"));
+        assert!(message.contains("mapping busy"));
+
+        let signature = close_on_failed_probe(Ok("LVM2_member".into()), || {
+            panic!("a supported mapping must remain open")
+        })
+        .unwrap();
+        assert_eq!(signature, "LVM2_member");
+    }
 }
