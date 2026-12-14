@@ -92,8 +92,18 @@ No spaces allowed!
 ## Building and publishing releases
 
 The [build workflow](.github/workflows/ci.yml) builds and tests stable and beta
-Rust toolchains on native Ubuntu 22.04 x86-64 and ARM64 runners. Cargo commands
-use `--locked` to preserve the dependency versions in `Cargo.lock`.
+Rust toolchains through a shared architecture matrix on native Ubuntu 22.04
+x86-64 and ARM64 runners. Cargo commands use `--locked` to preserve the
+dependency versions in `Cargo.lock`.
+
+Both architectures build and test using Rust's `*-unknown-linux-musl` targets.
+The workflow installs musl compilers and links release binaries statically,
+rather than depending on the Ubuntu runner's glibc. This avoids newer glibc
+requirements that prevent GNU-target builds from starting on systems such as
+RHEL 8 (glibc 2.28). For stable builds, the workflow rejects binaries with an ELF
+interpreter, shared-library dependencies, or GLIBC version requirements, and
+smoke-tests `alar --help` in a native UBI 8 container. This checks startup
+compatibility, not the recovery actions or their external tool requirements.
 
 Publishing a GitHub Release, including a prerelease, triggers the workflow for
 its tagged commit. Only after all build and test jobs succeed does a separate
