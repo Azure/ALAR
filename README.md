@@ -89,6 +89,29 @@ If more than one action has to be applied this is possible as well. Pass over bo
 **NOTE**
 No spaces allowed!
 
+## Building and publishing releases
+
+The [build workflow](.github/workflows/ci.yml) builds and tests stable and beta
+Rust toolchains through a shared architecture matrix on native Ubuntu 22.04
+x86-64 and ARM64 runners. Cargo commands use `--locked` to preserve the
+dependency versions in `Cargo.lock`.
+
+Both architectures build and test using Rust's `*-unknown-linux-musl` targets.
+The workflow installs musl compilers and links release binaries statically,
+rather than depending on the Ubuntu runner's glibc. This provides independence
+from the repair OS libraries.  There is a smoke test built in to validate the 
+executable but not the scripts.
+
+Publishing a GitHub Release, including a prerelease, triggers the workflow for
+its tagged commit. Only after all build and test jobs succeed does a separate
+publishing job attach the stable binaries, `alar` and `alar-aarch64`, to that
+release. Push and pull request builds do not publish release assets.
+
+Repository action policies must allow the pinned versions of `actions/checkout`,
+`actions/upload-artifact`, and `actions/download-artifact` used in the workflow.
+Build jobs have read-only repository permissions; only the publishing job
+requests `contents: write`. No personal access token is required.
+
 ## LICENSE
 Licensed under either of
 * Apache License, Version 2.0
